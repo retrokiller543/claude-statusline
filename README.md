@@ -1,70 +1,141 @@
-# claude-statusline
+# statusline
 
-A Claude Code statusline in a single Zig file. No daemon, no cache, no
-background process — it reads the JSON Claude Code pipes to stdin, prints three
-lines, and exits in about 2ms.
+A Claude Code statusline in one Zig file. No daemon, no cache, no background
+process — it reads the JSON that Claude Code pipes to stdin, prints up to three
+lines, and exits in a couple of milliseconds.
 
 ```
-5h[▓▓        19%   ]⏰54m →23% | 7d[▓▓▓▓      40%   ]⏰3d05h →66% | Opus 5 (1M context)(83.1k/1M) | cache 59m24s
-⤷ 025 · main · +148 -9
-⚙ effort:high · think:on · fast:off · style:王垠体
+5h━━───────── 19% ⏰52m →23% | 7d━━━━━━━━━━─ 91% ⏰3d04h →168% | Opus 5 | 83.1k/1M | cache 58m11s | $4.23
+⤷ statusline · main · +148 -9 · 47m
+⚙ effort:high · think:on · fast:off · style:default
 ```
 
-## Why this exists
+Twelve themes, three bar shapes, seventeen segments you can arrange however
+you like. `zig build && cp zig-out/bin/statusline ~/.claude/`.
 
-The popular statusline tools run a **resident daemon**. Measured on this
-machine, one of them burned 6.7% of a core continuously — including while
-zero sessions were active, because its 1Hz render loop re-scanned the whole
-session tree every tick regardless.
+## Why it's one file
 
-That daemon exists to hide startup cost, not compute cost. The actual work is
-trivial: **almost everything on screen is already in the stdin payload.**
+A statusline is not on anyone's critical path, so wall-clock time is the wrong
+thing to measure. What it actually spends is **CPU, once per second, per open
+session** — and that multiplies. Twenty-four sessions at a one-second refresh
+is twenty-four process launches every second, forever, in the background of
+whatever you were doing.
 
-| Segment | Source | Free? |
+Which makes process startup the entire bill. The work itself is a JSON parse
+and some arithmetic:
+
+| Segment | Where it comes from | Cost |
 |---|---|---|
-| `5h` / `7d` bars, reset clocks | `rate_limits.*` | yes |
-| model name, context tokens | `model`, `context_window` | yes |
-| directory | `cwd` | yes |
-| `+148 -9` | `cost.total_lines_{added,removed}` | yes |
-| `effort` / `think` / `fast` / `style` | `effort`, `thinking`, `fast_mode`, `output_style` | yes |
-| `→23%` projection | linear extrapolation to `resets_at` | 3 lines of arithmetic |
-| `cache 59m24s` | `mtime(transcript_path)` + 1h TTL | one `stat` |
-| branch name | read `.git/HEAD` | one file read |
+| `5h` / `7d` bars, reset clocks | `rate_limits.*` | free |
+| model, context, cost, duration, version | `model`, `context_window`, `cost`, `version` | free |
+| directory, `+148 -9` | `cwd`, `cost.total_lines_*` | free |
+| `effort` / `think` / `fast` / `style` | `effort`, `thinking`, `fast_mode`, `output_style` | free |
+| `→23%` projection | extrapolate the burn rate to `resets_at` | three lines of arithmetic |
+| `cache 58m11s` | `mtime(transcript_path)` + the 1h cache TTL | one `stat` |
+| branch name | read `.git/HEAD` | one `read` |
 
-Fourteen segments, eleven of them handed over for free. There is nothing here
-worth caching, let alone running a daemon for.
-
-## Cost
-
-Measured with `getrusage(RUSAGE_CHILDREN)` over 100 invocations. The `@24Hz`
-column is what it actually costs on a machine with ~23 open Claude Code
-sessions, each refreshing once per second.
-
-| | CPU per call | @24Hz | resident |
-|---|---|---|---|
-| **this (Zig)** | **2.44 ms** | **5.9%** of a core | none |
-| reference/statusline.py | 27.82 ms | 66.8% | none |
-| a daemon-backed tool | 39.28 ms | 94.3% | + 6.7% always-on |
-
-The Python version is in `reference/` because it makes the point: it produces
-**byte-identical output** and is less than half the code, yet costs 11x more.
-Profiling it shows why — its own logic accounts for 1.1ms of that 27.82ms.
-The other 96% is CPython starting up. That is the entire problem, and it is
-why a daemon does not fix it: the daemon's thin client is itself a Python
-process paying the same 25ms floor.
+Everything on screen is either already in the payload or two syscalls away.
+There is nothing here worth caching, and nothing worth keeping a process alive
+for. The only real cost is starting up — so don't spend much starting up.
 
 Two things that look free and are not:
 
-- **Forking `git`** to read a branch name costs ~25ms of CPU — more than this
-  whole program. The name is sitting in `.git/HEAD`; just read the file.
-- **`#!/usr/bin/env python3`** resolves through the pyenv shim, a bash script
-  that costs ~220ms per launch — 8x the interpreter it is looking for.
+- **Forking `git`** for a branch name costs an order of magnitude more CPU than
+  this entire program. The name is sitting in `.git/HEAD`; read the file.
+- **The `#!/usr/bin/env` shim.** If your `python3` resolves through a version
+  manager, that first hop is a shell script that can cost several times more
+  than the interpreter it goes on to exec.
+
+## Segments
+
+Seventeen, each of which renders nothing at all when its data is absent — a
+missing field drops one segment, never the whole line.
+
+| | | | |
+|---|---|---|---|
+| `5h` `7d` | rate-limit bar, reset clock, projection | `model` | display name |
+| `ctx` | `83.1k/1M` | `ctxbar` | the same as a bar |
+| `cache` | prompt-cache countdown | `cost` | session cost in USD |
+| `dur` | session duration | `api` | time spent in API calls |
+| `ver` | Claude Code version | `dir` | current directory |
+| `branch` | git branch, or `(no git)` | `diff` | lines added / removed |
+| `effort` `think` `fast` `style` | session modes | | |
+
+`ctxbar` exists for accounts with no rate limits at all — relays, Bedrock,
+Vertex — where `5h` and `7d` render nothing and the line wants an anchor:
+
+```sh
+statusline --layout 'ctxbar,model,cache / dir,branch,diff'
+```
+
+## Layout
+
+One flag describes the whole thing. `/` starts a line, `,` separates segments:
+
+```sh
+statusline --layout '5h,7d,model,ctx,cache,cost / dir,branch,diff,dur / effort,think,fast,style'
+```
+
+That is the default. Dropping a segment means deleting a word, reordering means
+moving one, and adding a line means adding a `/` — which is why there is no
+config file and no list of `show_x` toggles. Ordering and grouping come free
+with a list and don't come at all with a pile of booleans.
+
+A line whose segments all render nothing is dropped, separator and all. So a
+narrow layout on a quiet session collapses instead of leaving debris.
+
+## Themes
+
+A theme is not a palette, it's an assignment of eight semantic slots. Any
+colorscheme maps onto them once:
+
+| Slot | Used for | Take your theme's |
+|---|---|---|
+| `ink` | text printed **on** a filled bar cell | background |
+| `dir` | primary text | foreground |
+| `dim` | separators, secondary text | comment / muted |
+| `slot` | the empty part of a bar | surface / current-line |
+| `green` `amber` `red` | bar fill, under 60 / 85 / over | green, yellow, red |
+| `blue` | model name, mode flags | blue |
+
+`ink` is the one that trips people up. It rides on top of a filled cell whose
+background is green, amber or red — so it wants the theme's *background* color.
+Fill in the foreground there and you get light text on a light fill.
+
+Twelve are built in: `light` `dark` `gruvbox` `gruvbox-light` `nord` `mocha`
+`latte` `tokyo-night` `dracula` `rose-pine` `solarized` `solarized-light`.
+`light` and `dark` are deliberately desaturated — standard ANSI greens and
+blues glare on a white terminal and light grays vanish into it outright.
+
+Adding one is a single row in the table at the top of `statusline.zig`. No
+logic changes.
+
+There is no terminal-background auto-detection, and there won't be: it needs an
+OSC query and a reply read, and this program's stdout is a pipe, not a tty.
+
+## Bar shapes
+
+```
+--bar block      5h[▓▓   19%   ] ⏰52m      fill is a background color; ▓ here is a stand-in
+--bar hairline   5h━━───────── 19% ⏰52m
+--bar dots       5h●●········· 19% ⏰52m
+```
+
+`block` parks the number inside the track so the segment holds a fixed width
+however the percentage rounds, and flips the ink with the fill so the digits
+stay legible across the seam. `hairline` and `dots` don't paint backgrounds,
+which makes for a much quieter line. `--bar-width` takes 4 to 40.
+
+A shape is four knobs in a table, not a renderer per style, so new ones are
+also a single row.
 
 ## Install
 
+Needs Zig 0.16.
+
 ```sh
-zig build-exe statusline.zig -O ReleaseFast   # zig 0.16
-cp statusline ~/.claude/statusline
+zig build -Doptimize=ReleaseFast
+cp zig-out/bin/statusline ~/.claude/statusline
 ```
 
 Then in `~/.claude/settings.json`:
@@ -73,39 +144,90 @@ Then in `~/.claude/settings.json`:
 {
   "statusLine": {
     "type": "command",
-    "command": "/Users/you/.claude/statusline",
+    "command": "/Users/you/.claude/statusline --theme nord --bar hairline",
     "refreshInterval": 1
   }
 }
 ```
 
-`refreshInterval` is per session. With many sessions open the aggregate rate is
-that multiplied by the session count, which is what the `@24Hz` column above
-measures. Raising it is the cheapest lever if the cost ever matters.
+Configuration lives entirely in that command string, which is the point of
+using flags rather than a config file or environment variables: the complete
+current setup is visible in the same place you already look, and environment
+variables aren't reliably visible to a spawned statusline process anyway.
 
-## Theme
+`statusline --list` prints every theme, shape and segment name.
 
-`theme_light` at the top of `statusline.zig` picks between two palettes, both
-deliberately desaturated. Standard ANSI greens and blues glare on a white
-terminal, and light grays vanish into it — an early version used 256-color
-index `251` for the directory name, which on a light background is very nearly
-invisible.
+## Cost
 
-The bars carry their own percentage rather than printing it after the bracket,
-so a segment keeps a fixed width however the number rounds. Ink flips with the
-fill (near-white on filled, near-black on the empty track) so the digits stay
-readable across the boundary. Fill goes green → amber at 60% → red at 85%.
+`python3 bench/bench.py`, 100 invocations each, CPU attributed via
+`getrusage(RUSAGE_CHILDREN)`. The last column is the share of one core at
+twenty-four sessions refreshing once a second.
 
-## Notes on Zig 0.16
+| | CPU/call | wall/call | @24 Hz |
+|---|---|---|---|
+| **this** | **2.4 ms** | 3.8 ms | **5.7%** of a core |
+| `bench/statusline.py` | 24.0 ms | 26.0 ms | 57.6% |
+
+`bench/statusline.py` is the control, not an alternative. It produces
+byte-identical output for the default layout — same bars, same colors, same
+column for every glyph — in less than half the code, and costs ten times as
+much. Profiling puts about 1 ms of that 24 ms in its own logic. The other 95%
+is CPython booting.
+
+That is what a native binary buys, and it's also why a resident daemon doesn't
+buy the same thing: a daemon's thin client is another process paying the same
+startup floor, plus a process that now runs whether or not anyone is looking.
+
+If the cost ever does matter, `refreshInterval` is the cheapest lever, since
+the aggregate rate is sessions divided by interval.
+
+## Implementation notes
+
+**Optional segments are free.** The renderer writes everything into one buffer
+and tracks the write position. For each segment it marks the position, emits
+the separator, runs the segment, and rewinds over both if the segment turned
+out to have nothing to say. Two things fall out of that for nothing: no orphan
+separators, and an all-empty line produces no blank line rather than a bare
+prefix.
+
+**Failures degrade, they don't propagate.** Every JSON lookup returns null
+instead of trapping. Unparseable input, a missing field, a `stat` that fails —
+each of those costs one segment. An unknown segment name or a rejected flag is
+printed *on the statusline itself* in red, because stderr from a statusline
+command is swallowed by the client and a silently-dropped flag is
+indistinguishable from a broken build. At a terminal, where stdin would never
+arrive, a bad flag exits instead of hanging.
+
+**One arena, never freed.** The process lives about two milliseconds; the OS
+reclaims it. `main` takes `std.process.Init.Minimal` rather than the full
+`Init`, which would parse the entire environment into a map and set up preopens
+before `main` is even entered — more work than everything below it put
+together.
+
+### On Zig 0.16
 
 That release reworked IO into an explicit dependency, so most examples online
 no longer compile:
 
-- `std.fs.File` moved to `std.Io.File`
-- `writer()` / `reader()` now take an `Io` argument
-- `std.time.timestamp()` is gone; wall-clock time is `std.Io.Timestamp.now(io, .real)`
-- `{d:0>2}` reads the leading `0` as a sign flag on signed integers, rendering
-  `5` as `+5` instead of `05` — hence the hand-rolled `pad()`
+- `std.fs.File` is now `std.Io.File`; `writer()` / `reader()` take an `Io`
+- `std.time.timestamp()` is gone — wall clock is `std.Io.Timestamp.now(io, .real)`
+- `std.process.argsAlloc` is gone; argv arrives through the `main` parameter
+- `std.posix.isatty` is now `File.isTty(io)`
+- `{d:0>2}` reads the leading `0` as a sign flag on signed integers and renders
+  `5` as `+5` instead of `05`, hence the hand-rolled `pad()`
 
-Allocation is one arena that is never freed. The process lives ~2ms; the OS
-reclaims everything on exit.
+## Tests
+
+```sh
+zig build test     # unit tests plus the end-to-end smoke test
+zig build smoke    # just the smoke test
+```
+
+The smoke test feeds real payloads through the built binary and checks the
+things that are easy to break by accident: every theme and shape survives a
+full payload, every segment renders standalone, an empty payload produces zero
+lines, malformed JSON still exits 0, and a bad flag names itself on the line.
+
+## License
+
+MIT.

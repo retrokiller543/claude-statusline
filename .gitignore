@@ -1,5 +1,5 @@
-# build output — statusline is the compiled binary, same name as the source
-statusline
+# build output — the compiled binary shares its name with the source file
+/statusline
 *.o
 zig-out/
 .zig-cache/

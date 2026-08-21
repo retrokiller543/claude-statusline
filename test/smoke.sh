@@ -1,0 +1,109 @@
+#!/bin/sh
+# End-to-end check: feed the binary realistic session JSON and assert on what
+# comes back. Run directly or via `zig build smoke`.
+#
+#   sh test/smoke.sh [path-to-binary]
+set -eu
+
+BIN="${1:-./zig-out/bin/statusline}"
+[ -x "$BIN" ] || { echo "smoke: no binary at $BIN" >&2; exit 1; }
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+: > "$TMP/transcript.jsonl"
+
+now="$(date +%s)"
+fail=0
+
+check() { # check <name> <expected> <actual>
+  if [ "$2" = "$3" ]; then
+    printf '  ok   %s\n' "$1"
+  else
+    printf '  FAIL %s: expected %s, got %s\n' "$1" "$2" "$3" >&2
+    fail=1
+  fi
+}
+
+# Percentages and reset times are relative to now so the projection arrow and
+# the countdown both exercise their real code paths rather than clamping.
+full() {
+  cat <<EOF
+{
+  "cwd": "$PWD",
+  "transcript_path": "$TMP/transcript.jsonl",
+  "version": "2.1.3",
+  "model": { "id": "claude-opus-5", "display_name": "Opus 5" },
+  "rate_limits": {
+    "five_hour": { "used_percentage": 19, "resets_at": $((now + 3240)) },
+    "seven_day": { "used_percentage": 91, "resets_at": $((now + 277200)) }
+  },
+  "context_window": { "context_window_size": 1000000, "total_input_tokens": 83100 },
+  "cost": {
+    "total_cost_usd": 4.2317,
+    "total_duration_ms": 2823000,
+    "total_api_duration_ms": 412000,
+    "total_lines_added": 148,
+    "total_lines_removed": 9
+  },
+  "effort": { "level": "high" },
+  "thinking": { "enabled": true },
+  "fast_mode": false,
+  "output_style": { "name": "default" }
+}
+EOF
+}
+
+# No rate_limits at all — relay, Bedrock, Vertex.
+no_quota() {
+  cat <<EOF
+{ "cwd": "$PWD",
+  "model": { "display_name": "Opus 5" },
+  "context_window": { "context_window_size": 200000, "total_input_tokens": 83100 } }
+EOF
+}
+
+plain() { "$BIN" "$@" | perl -pe 's/\e\[[0-9;]*m//g'; }
+
+echo "smoke: $BIN"
+
+check "default layout is 3 lines" 3 "$(full | plain | wc -l | tr -d ' ')"
+
+# Every theme and every bar shape has to survive a full payload.
+for theme in $("$BIN" --list | sed -n 's/^themes: *//p'); do
+  check "theme $theme" 3 "$(full | plain --theme "$theme" | wc -l | tr -d ' ')"
+done
+for shape in $("$BIN" --list | sed -n 's/^bars: *//p'); do
+  check "bar $shape" 3 "$(full | plain --bar "$shape" | wc -l | tr -d ' ')"
+done
+
+# Every segment has to render standalone without tripping over itself.
+for seg in $("$BIN" --list | sed -n 's/^segments: *//p'); do
+  full | "$BIN" --layout "$seg" >/dev/null 2>&1 ||
+    { printf '  FAIL segment %s exited nonzero\n' "$seg" >&2; fail=1; }
+done
+echo "  ok   every segment renders standalone"
+
+# A payload with nothing to say must not emit blank lines.
+check "empty payload emits nothing" 0 "$(echo '{}' | plain | wc -l | tr -d ' ')"
+check "a line whose segments are all empty is dropped" 1 \
+  "$(no_quota | plain --layout '5h,7d / model' | wc -l | tr -d ' ')"
+
+# Degradation, not death.
+check "malformed json exits 0" 0 "$(echo 'not json' | "$BIN" >/dev/null 2>&1; echo $?)"
+check "unknown segment is named on the line" 1 \
+  "$(full | plain --layout 'bogus' | grep -c '?bogus')"
+check "bad flag off a tty still renders" 0 \
+  "$(full | "$BIN" --theme nope >/dev/null 2>&1; echo $?)"
+check "bad flag is reported on the line" 1 \
+  "$(full | plain --theme nope | grep -c 'unknown --theme')"
+
+check "--help exits 0" 0 "$("$BIN" --help >/dev/null; echo $?)"
+check "--list exits 0" 0 "$("$BIN" --list >/dev/null; echo $?)"
+
+# Bar width bounds.
+check "--bar-width 4 accepted" 3 "$(full | plain --bar-width 4 | wc -l | tr -d ' ')"
+check "--bar-width 40 accepted" 3 "$(full | plain --bar-width 40 | wc -l | tr -d ' ')"
+check "--bar-width 3 rejected" 1 "$(full | plain --bar-width 3 | grep -c 'out of range')"
+
+[ "$fail" -eq 0 ] || { echo "smoke: FAILED" >&2; exit 1; }
+echo "smoke: all checks passed"

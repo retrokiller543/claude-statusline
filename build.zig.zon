@@ -1,0 +1,15 @@
+.{
+    .name = .statusline,
+    .version = "0.2.0",
+    .minimum_zig_version = "0.16.0",
+    .fingerprint = 0x4210fdae260e04f4,
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "statusline.zig",
+        "test",
+        "README.md",
+        "LICENSE",
+    },
+}
