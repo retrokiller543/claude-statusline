@@ -1,0 +1,7 @@
+# build output — statusline is the compiled binary, same name as the source
+statusline
+*.o
+zig-out/
+.zig-cache/
+
+.DS_Store
