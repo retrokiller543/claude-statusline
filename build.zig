@@ -2,7 +2,9 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    // A statusline is startup-cost bound, so the default is the fast one.
+    // A statusline is startup-cost bound, so plain `zig build` should hand you
+    // the fast binary rather than a debug one. Note that naming a preferred
+    // mode replaces `-Doptimize=<mode>` with `-Drelease=true|false`.
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseFast });
 
     const root = b.createModule(.{
@@ -19,7 +21,15 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run.addArgs(args);
     b.step("run", "Build and run (feed it session JSON on stdin)").dependOn(&run.step);
 
-    const unit = b.addRunArtifact(b.addTest(.{ .root_module = root }));
+    // Unit tests run with safety checks on regardless of how the exe is built;
+    // ReleaseFast would compile out the overflow and bounds checks that make a
+    // failing test say something useful.
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("statusline.zig"),
+        .target = target,
+        .optimize = .Debug,
+    });
+    const unit = b.addRunArtifact(b.addTest(.{ .root_module = test_mod }));
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&unit.step);
 

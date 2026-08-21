@@ -134,9 +134,12 @@ also a single row.
 Needs Zig 0.16.
 
 ```sh
-zig build -Doptimize=ReleaseFast
+zig build
 cp zig-out/bin/statusline ~/.claude/statusline
 ```
+
+`zig build` produces a ReleaseFast binary by default, since a debug build of
+this would defeat the point. `-Drelease=false` gets you the debug one.
 
 Then in `~/.claude/settings.json`:
 
