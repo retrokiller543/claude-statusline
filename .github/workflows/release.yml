@@ -41,23 +41,19 @@ jobs:
             name="${pair%%:*}"; target="${pair#*:}"
             rm -rf zig-out
             zig build -Dtarget="$target"
+
+            # arm64 macOS will not exec an unsigned binary; the kernel kills it
+            # before anything of ours runs. Zig's linker ad-hoc signs during the
+            # link, which is why this project ships without a signing identity —
+            # so verify the binary going into the tarball actually got signed,
+            # rather than letting a user find out. x86_64 has no such rule.
+            if [ "$name" = aarch64-macos ]; then
+              python3 test/verify-macho-signature.py zig-out/bin/statusline
+            fi
+
             tar czf "dist/statusline-$name.tar.gz" -C zig-out/bin statusline
           done
           cd dist && sha256sum *.tar.gz | tee checksums.txt
-
-      - name: Verify the macOS binaries are signed
-        run: |
-          set -eu
-          # arm64 macOS refuses to exec an unsigned binary. Zig's linker
-          # ad-hoc signs it during the link, which is the whole reason this
-          # project needs no signing identity — so check that it actually did,
-          # rather than finding out from a user.
-          rm -rf zig-out && zig build -Dtarget=aarch64-macos
-          if ! od -A none -t x1 -N 4096 zig-out/bin/statusline | grep -qi 'fa de 0c c0'; then
-            echo "aarch64-macos binary carries no code signature" >&2
-            exit 1
-          fi
-          echo "aarch64-macos: LC_CODE_SIGNATURE present"
 
       - name: Publish
         env:

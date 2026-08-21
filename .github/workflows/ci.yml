@@ -18,8 +18,18 @@ jobs:
         with:
           version: 0.16.0
       - run: zig fmt --check statusline.zig build.zig
-      - run: shellcheck install.sh test/smoke.sh test/install-test.sh
+      # Only Ubuntu runners ship shellcheck, and the scripts are the same on
+      # both, so there is nothing to gain from installing it twice.
+      - if: runner.os == 'Linux'
+        run: shellcheck install.sh test/smoke.sh test/install-test.sh
       - run: zig build test
+      # Cross-check the signature detector against the real thing on the one
+      # runner that has codesign.
+      - if: runner.os == 'macOS'
+        run: |
+          zig build -Dtarget=aarch64-macos -p /tmp/xbuild
+          python3 test/verify-macho-signature.py /tmp/xbuild/bin/statusline
+          codesign -v /tmp/xbuild/bin/statusline
 
   cross:
     # The binary has no dependencies, so every target it claims to support

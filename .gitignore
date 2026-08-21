@@ -3,5 +3,6 @@
 *.o
 zig-out/
 .zig-cache/
+dist/
 
 .DS_Store
