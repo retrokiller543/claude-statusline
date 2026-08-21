@@ -131,6 +131,27 @@ also a single row.
 
 ## Install
 
+```sh
+curl -fsSL https://raw.githubusercontent.com/l0ng-ai/claude-statusline/main/install.sh | sh
+```
+
+Downloads the binary for your platform, verifies it against `checksums.txt`,
+checks that it actually runs, and adds a `statusLine` entry to
+`~/.claude/settings.json` — but only if you don't already have one. An existing
+`statusLine` is your decision, and an unparseable settings.json is your
+problem; it prints the snippet and leaves the file alone in both cases.
+`NO_CONFIGURE=1` skips that step entirely, `INSTALL_DIR` and `VERSION`
+override the rest.
+
+No code signing or notarization is involved and none is needed. arm64 macOS
+won't exec an unsigned binary, but Zig's linker ad-hoc signs during the link,
+and release builds are checked for that signature before publishing.
+Notarization only matters to Gatekeeper, and Gatekeeper only inspects files
+carrying `com.apple.quarantine` — which `curl` doesn't set. (A *browser*
+download would. `install.sh` strips the attribute anyway.)
+
+### From source
+
 Needs Zig 0.16.
 
 ```sh
@@ -141,7 +162,7 @@ cp zig-out/bin/statusline ~/.claude/statusline
 `zig build` produces a ReleaseFast binary by default, since a debug build of
 this would defeat the point. `-Drelease=false` gets you the debug one.
 
-Then in `~/.claude/settings.json`:
+Either way, in `~/.claude/settings.json`:
 
 ```json
 {
@@ -222,7 +243,7 @@ no longer compile:
 ## Tests
 
 ```sh
-zig build test     # unit tests plus the end-to-end smoke test
+zig build test     # unit tests, smoke test, install-script test
 zig build smoke    # just the smoke test
 ```
 
@@ -230,6 +251,10 @@ The smoke test feeds real payloads through the built binary and checks the
 things that are easy to break by accident: every theme and shape survives a
 full payload, every segment renders standalone, an empty payload produces zero
 lines, malformed JSON still exits 0, and a bad flag names itself on the line.
+
+`test/install-test.sh` covers the settings.json merge — the only code in this
+repo that writes to a file somebody else owns. It extracts the merge step out
+of `install.sh` rather than keeping a copy, so it can't drift from what ships.
 
 ## License
 

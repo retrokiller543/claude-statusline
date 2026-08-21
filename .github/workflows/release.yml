@@ -1,0 +1,80 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and publish"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # Every target cross-compiles from one runner. There is no per-platform
+    # toolchain to install and nothing to link against, so a build matrix would
+    # just be four machines doing what one does in under a minute.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Build every target
+        run: |
+          set -eu
+          mkdir -p dist
+          # asset-name:zig-target. The asset names are what uname reports, so
+          # install.sh can build the filename without a lookup table.
+          for pair in \
+            aarch64-macos:aarch64-macos \
+            x86_64-macos:x86_64-macos \
+            aarch64-linux:aarch64-linux-musl \
+            x86_64-linux:x86_64-linux-musl
+          do
+            name="${pair%%:*}"; target="${pair#*:}"
+            rm -rf zig-out
+            zig build -Dtarget="$target"
+            tar czf "dist/statusline-$name.tar.gz" -C zig-out/bin statusline
+          done
+          cd dist && sha256sum *.tar.gz | tee checksums.txt
+
+      - name: Verify the macOS binaries are signed
+        run: |
+          set -eu
+          # arm64 macOS refuses to exec an unsigned binary. Zig's linker
+          # ad-hoc signs it during the link, which is the whole reason this
+          # project needs no signing identity — so check that it actually did,
+          # rather than finding out from a user.
+          rm -rf zig-out && zig build -Dtarget=aarch64-macos
+          if ! od -A none -t x1 -N 4096 zig-out/bin/statusline | grep -qi 'fa de 0c c0'; then
+            echo "aarch64-macos binary carries no code signature" >&2
+            exit 1
+          fi
+          echo "aarch64-macos: LC_CODE_SIGNATURE present"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -eu
+          cat > notes.md <<EOF
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh
+          \`\`\`
+
+          No code signing or notarization is involved: \`curl\` does not set the
+          quarantine attribute, and the arm64 binaries are ad-hoc signed by the
+          linker. Verify a download against \`checksums.txt\`.
+          EOF
+          gh release create "$TAG" dist/* \
+            --title "$TAG" \
+            --notes-file notes.md \
+            --generate-notes

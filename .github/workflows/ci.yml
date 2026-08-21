@@ -18,6 +18,7 @@ jobs:
         with:
           version: 0.16.0
       - run: zig fmt --check statusline.zig build.zig
+      - run: shellcheck install.sh test/smoke.sh test/install-test.sh
       - run: zig build test
 
   cross:
