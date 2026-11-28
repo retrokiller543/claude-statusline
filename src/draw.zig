@@ -58,14 +58,30 @@ pub fn visibleWidth(s: []const u8) usize {
         const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
         const end = @min(i + n, s.len);
         const cp = std.unicode.utf8Decode(s[i..end]) catch 0xfffd;
-        w += if (isWide(cp)) 2 else 1;
+        w += if (isZeroWidth(cp)) 0 else if (isWide(cp)) 2 else 1;
         i = end;
     }
     return w;
 }
 
+/// Combining marks, joiners and variation selectors: they ride on the
+/// previous cell.
+fn isZeroWidth(cp: u21) bool {
+    return switch (cp) {
+        0x0300...0x036F, 0x1AB0...0x1AFF, 0x1DC0...0x1DFF, 0x20D0...0x20FF => true,
+        0x200B...0x200F, 0xFE00...0xFE0F, 0xFE20...0xFE2F => true,
+        else => false,
+    };
+}
+
 fn isWide(cp: u21) bool {
     return switch (cp) {
+        // East Asian Wide / Fullwidth: Hangul Jamo, CJK radicals through
+        // Yi, Hangul syllables, compatibility ideographs, vertical and
+        // fullwidth forms, and the supplementary ideographic planes.
+        0x1100...0x115F, 0x2E80...0x303E, 0x3041...0x33FF, 0x3400...0x4DBF => true,
+        0x4E00...0x9FFF, 0xA000...0xA4CF, 0xAC00...0xD7A3, 0xF900...0xFAFF => true,
+        0xFE30...0xFE6F, 0xFF00...0xFF60, 0xFFE0...0xFFE6, 0x20000...0x3FFFD => true,
         0x1F000...0x1FAFF => true,
         0x231A, 0x231B, 0x23E9...0x23EC, 0x23F0, 0x23F3 => true, // watch, hourglass, alarm clock, ...
         0x23F1, 0x23F2 => true, // stopwatch, timer
@@ -210,6 +226,10 @@ test visibleWidth {
     try std.testing.expectEqual(@as(usize, 2), visibleWidth("⏰"));
     try std.testing.expectEqual(@as(usize, 3), visibleWidth("━─●"));
     try std.testing.expectEqual(@as(usize, 0), visibleWidth(""));
+    try std.testing.expectEqual(@as(usize, 10), visibleWidth("界界界界界")); // CJK
+    try std.testing.expectEqual(@as(usize, 4), visibleWidth("ＡＢ")); // fullwidth latin
+    try std.testing.expectEqual(@as(usize, 4), visibleWidth("한글")); // hangul syllables
+    try std.testing.expectEqual(@as(usize, 1), visibleWidth("e\u{301}")); // combining acute
 }
 
 test "link prints only the text for an unsafe url" {
