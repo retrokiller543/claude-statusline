@@ -129,6 +129,13 @@ check "right-only line still renders" 1 "$(no_quota | COLUMNS=80 plain --layout 
 # no_quota has no cost block, so `api` renders nothing there
 check "empty right group adds nothing" "$(no_quota | plain --layout 'model')" \
   "$(no_quota | COLUMNS=80 plain --layout 'model > api')"
+# Wide (CJK) cells: M + 5 spaces + 5 wide chars is 11 characters but 16 cells
+# (COLUMNS-4); too wide to fit at COLUMNS=12, so it falls back to a separator.
+cjk='{"cwd":"/界界界界界","model":{"display_name":"M"}}'
+line="$(printf '%s' "$cjk" | COLUMNS=20 plain --layout 'model > dir')"
+check "CJK right group aligns by cells" 11 "$(printf '%s' "$line" | chars)"
+check "CJK right group falls back when it cannot fit" 1 \
+  "$(printf '%s' "$cjk" | COLUMNS=12 plain --layout 'model > dir' | grep -c '^M | 界界界界界$')"
 check "--right-margin 41 rejected" 1 "$(full | plain --right-margin 41 | grep -c 'out of range')"
 line="$(full | COLUMNS=120 plain --layout 'model > dir' --right-margin 4)"
 check "--right-margin shifts the group" 112 "$(printf '%s' "$line" | chars)"

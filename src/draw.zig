@@ -68,7 +68,7 @@ pub fn visibleWidth(s: []const u8) usize {
 /// previous cell.
 fn isZeroWidth(cp: u21) bool {
     return switch (cp) {
-        0x0300...0x036F, 0x1AB0...0x1AFF, 0x1DC0...0x1DFF, 0x20D0...0x20FF => true,
+        0x0300...0x036F, 0x1160...0x11FF, 0x1AB0...0x1AFF, 0x1DC0...0x1DFF, 0x20D0...0x20FF => true,
         0x200B...0x200F, 0xFE00...0xFE0F, 0xFE20...0xFE2F => true,
         else => false,
     };
@@ -230,6 +230,7 @@ test visibleWidth {
     try std.testing.expectEqual(@as(usize, 4), visibleWidth("ＡＢ")); // fullwidth latin
     try std.testing.expectEqual(@as(usize, 4), visibleWidth("한글")); // hangul syllables
     try std.testing.expectEqual(@as(usize, 1), visibleWidth("e\u{301}")); // combining acute
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("\u{1112}\u{1161}\u{11AB}")); // conjoining jamo: one syllable
 }
 
 test "link prints only the text for an unsafe url" {
