@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const builtin = @import("builtin");
 const forge = @import("forge.zig");
 const http = @import("http.zig");
 
@@ -100,20 +101,50 @@ pub fn loginFor(logins: []const TeaLogin, host: []const u8) ?TeaLogin {
     return null;
 }
 
-/// `$XDG_CONFIG_HOME/tea/config.yml`, else `$HOME/.config/tea/config.yml`.
-/// Any error yields no logins.
+/// First readable tea config among `teaConfigPaths`. Any error yields no
+/// logins.
 pub fn teaLogins(arena: Allocator, io: std.Io, environ: std.process.Environ) []TeaLogin {
-    const path = teaConfigPath(arena, environ.getPosix("XDG_CONFIG_HOME"), environ.getPosix("HOME")) orelse return &.{};
+    var storage: [3][]const u8 = undefined;
+    const paths = teaConfigPaths(&storage, arena, builtin.os.tag, environ.getPosix("XDG_CONFIG_HOME"), environ.getPosix("HOME"));
     const buf = arena.alloc(u8, max_config) catch return &.{};
-    const body = std.Io.Dir.cwd().readFile(io, path, buf) catch return &.{};
-    return parseTeaConfig(arena, body) catch &.{};
+    for (paths) |path| {
+        const body = std.Io.Dir.cwd().readFile(io, path, buf) catch continue;
+        return parseTeaConfig(arena, body) catch &.{};
+    }
+    return &.{};
 }
 
-fn teaConfigPath(arena: Allocator, xdg: ?[]const u8, home: ?[]const u8) ?[]const u8 {
-    if (xdg) |x| if (x.len != 0) return std.fmt.allocPrint(arena, "{s}/tea/config.yml", .{x}) catch null;
-    const h = home orelse return null;
-    if (h.len == 0) return null;
-    return std.fmt.allocPrint(arena, "{s}/.config/tea/config.yml", .{h}) catch null;
+/// Where tea may keep its logins, most likely first: `$XDG_CONFIG_HOME/tea`,
+/// else the platform config home (tea uses adrg/xdg, whose default is
+/// `~/Library/Application Support` on macOS and `~/.config` elsewhere), then
+/// `~/.config` as a fallback on macOS for older tea or hand-set XDG layouts,
+/// then the legacy `~/.tea/tea.yml`.
+fn teaConfigPaths(
+    storage: *[3][]const u8,
+    arena: Allocator,
+    os: std.Target.Os.Tag,
+    xdg: ?[]const u8,
+    home: ?[]const u8,
+) []const []const u8 {
+    var n: usize = 0;
+    if (xdg) |x| if (x.len != 0) {
+        storage[n] = std.fmt.allocPrint(arena, "{s}/tea/config.yml", .{x}) catch return storage[0..n];
+        n += 1;
+        return storage[0..n];
+    };
+    const h = home orelse return storage[0..0];
+    if (h.len == 0) return storage[0..0];
+    const rels = [_][]const u8{
+        if (os == .macos) "Library/Application Support/tea/config.yml" else ".config/tea/config.yml",
+        if (os == .macos) ".config/tea/config.yml" else ".tea/tea.yml",
+        ".tea/tea.yml",
+    };
+    const count: usize = if (os == .macos) 3 else 2;
+    for (rels[0..count]) |rel| {
+        storage[n] = std.fmt.allocPrint(arena, "{s}/{s}", .{ h, rel }) catch break;
+        n += 1;
+    }
+    return storage[0..n];
 }
 
 fn envToken(environ: std.process.Environ, names: []const []const u8) ?struct { []const u8, []const u8 } {
@@ -269,6 +300,25 @@ test "token: forgejo env token only goes to known hosts" {
     const tea = token(arena.allocator(), testing.io, env, .forgejo, "git.tosic.nu", l, true);
     try testing.expectEqualStrings("envtok", tea.value.?);
     try testing.expectEqual(Source.env, tea.source);
+}
+
+test teaConfigPaths {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var st: [3][]const u8 = undefined;
+    const mac = teaConfigPaths(&st, ar.allocator(), .macos, null, "/Users/e");
+    try testing.expectEqual(@as(usize, 3), mac.len);
+    try testing.expectEqualStrings("/Users/e/Library/Application Support/tea/config.yml", mac[0]);
+    try testing.expectEqualStrings("/Users/e/.config/tea/config.yml", mac[1]);
+    try testing.expectEqualStrings("/Users/e/.tea/tea.yml", mac[2]);
+    const lin = teaConfigPaths(&st, ar.allocator(), .linux, null, "/home/e");
+    try testing.expectEqual(@as(usize, 2), lin.len);
+    try testing.expectEqualStrings("/home/e/.config/tea/config.yml", lin[0]);
+    try testing.expectEqualStrings("/home/e/.tea/tea.yml", lin[1]);
+    const x = teaConfigPaths(&st, ar.allocator(), .macos, "/x", "/Users/e");
+    try testing.expectEqual(@as(usize, 1), x.len);
+    try testing.expectEqualStrings("/x/tea/config.yml", x[0]);
+    try testing.expectEqual(@as(usize, 0), teaConfigPaths(&st, ar.allocator(), .linux, null, null).len);
 }
 
 test "helpers" {
