@@ -139,7 +139,10 @@ pr_payload() { # pr_payload <cwd> [extra json members]
 record="$TMP/cache/claude-statusline/pr/github.com/acme/widgets/feature%2Fx"
 
 check "pr outside a repo renders nothing" 0 \
-  "$(pr_payload "$PWD/.." | plain --layout pr | wc -l | tr -d ' ')"
+  "$(norepo="$(mktemp -d)"
+    pr_payload "$norepo" '"pr": {"number": 7, "url": "https://github.com/acme/widgets/pull/7"}' |
+      plain --layout pr | wc -l | tr -d ' '
+    rmdir "$norepo")"
 
 mkdir -p "$(dirname "$record")"
 printf 'v1\nfetched_at %s\noutcome ok\nnumber 42\nurl https://github.com/acme/widgets/pull/42\nreview approved\nci success\n' \

@@ -125,12 +125,12 @@ GitHub Enterprise, self-hosted instances, SSH aliases, or non-default API
 paths:
 
 ```sh
-statusline --layout '… > pr' --forge git.example.com=forgejo --forge ghe.corp=github@https://ghe.corp/api/v3
+statusline --layout '… > pr' --forge git.example.com=forgejo --forge ghe.corp=github@https://ghe.corp/api
 ```
 
 For Forgejo, [tea](https://gitea.com/gitea/tea) logins also supply the API URL.
 
-Tokens are optional for public repositories and are looked up in this order:
+Tokens are optional for public Forgejo/Gitea repositories; GitHub and Bitbucket need one (without it only the PR Claude Code itself reports is shown). They are looked up in this order:
 
 | Forge | Token |
 |---|---|
@@ -142,7 +142,9 @@ Environment variables must be set where `claude` is launched. The Forgejo env
 token is only sent to a host named by a `--forge` override or a tea login;
 otherwise requests go unauthenticated. If you only have `FORGEJO_TOKEN`, add
 `--forge HOST=forgejo`. Tokens never appear in argv, the cache, or output, and
-redirects are not followed.
+redirects are not followed. HTTPS proxies (`https_proxy`) are not supported.
+An origin on an unknown host is treated as Forgejo and queried anonymously, so
+add a `--forge` override for anything else.
 
 If the segment is empty, run `statusline --pr-debug` inside the repository
 first. It prints the repo, branch, forge, API base, token *source* (never the
@@ -241,7 +243,8 @@ Either way, in `~/.claude/settings.json`:
 Configuration lives entirely in that command string, which is the point of
 using flags rather than a config file or environment variables: the complete
 current setup is visible in the same place you already look, and environment
-variables aren't reliably visible to a spawned statusline process anyway.
+variables aren't reliably visible to a spawned statusline process anyway
+(the one exception is PR status, whose API tokens come from the environment; see above).
 
 `statusline --list` prints every theme, shape and segment name.
 
