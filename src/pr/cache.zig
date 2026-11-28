@@ -40,13 +40,36 @@ pub fn escape(arena: Allocator, s: []const u8) ![]const u8 {
     return out.items;
 }
 
+/// Longest path component we emit. NAME_MAX is 255 on common filesystems;
+/// the rest is room for the longest suffix appended to a record name:
+/// `.lock.take` (10) or `.tmp.<pid>` (up to 16).
+const max_component = 200;
+const digest_hex = 24;
+
+/// `escape`, but never longer than `max_component`. An over-long name keeps a
+/// prefix and ends in `~` plus a SHA-256 digest of the whole input. `~` is
+/// always percent-encoded by `escape`, so a shortened name cannot collide with
+/// an unshortened one, and the digest keeps distinct long names apart. Names
+/// that already fit are untouched, so existing cache entries stay valid.
+pub fn component(arena: Allocator, s: []const u8) ![]const u8 {
+    const full = try escape(arena, s);
+    if (full.len <= max_component) return full;
+
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(s, &digest, .{});
+    var cut: usize = max_component - 1 - digest_hex;
+    // Do not slice a %XX triple in half.
+    if (full[cut - 1] == '%') cut -= 1 else if (cut >= 2 and full[cut - 2] == '%') cut -= 2;
+    return std.fmt.allocPrint(arena, "{s}~{x}", .{ full[0..cut], digest[0 .. digest_hex / 2] });
+}
+
 pub fn recordPath(arena: Allocator, dir: []const u8, repo: git.Repo, branch: []const u8) ![]const u8 {
     return std.fs.path.join(arena, &.{
         dir,
-        try escape(arena, repo.host),
-        try escape(arena, repo.owner),
-        try escape(arena, repo.name),
-        try escape(arena, branch),
+        try component(arena, repo.host),
+        try component(arena, repo.owner),
+        try component(arena, repo.name),
+        try component(arena, branch),
     });
 }
 
@@ -141,6 +164,32 @@ pub fn tryLock(arena: Allocator, io: std.Io, path: []const u8, now: i64) bool {
     if (std.fmt.parseInt(i64, std.mem.trim(u8, old, " \r\n"), 10)) |at| {
         if (now - at <= lock_stale) return false;
     } else |_| {}
+    return takeOver(arena, io, lock, old, body, now);
+}
+
+/// Replace a lock seen as stale, for at most one caller. Racing takers could
+/// each overwrite the lock and all report success, so the swap happens under
+/// a `.take` marker created exclusively: whoever holds it re-reads the lock
+/// and proceeds only if it is still byte-for-byte what was judged stale.
+/// A marker left by a crashed taker is cleared once it is itself stale; that
+/// attempt still reports failure and the next render retries.
+fn takeOver(arena: Allocator, io: std.Io, lock: []const u8, seen: []const u8, body: []const u8, now: i64) bool {
+    const cwd = std.Io.Dir.cwd();
+    const marker = std.fmt.allocPrint(arena, "{s}.take", .{lock}) catch return false;
+    if (cwd.writeFile(io, .{ .sub_path = marker, .data = body, .flags = .{ .exclusive = true } })) |_| {} else |err| {
+        if (err == error.PathAlreadyExists) {
+            var mbuf: [64]u8 = undefined;
+            const m = cwd.readFile(io, marker, &mbuf) catch return false;
+            const at = std.fmt.parseInt(i64, std.mem.trim(u8, m, " \r\n"), 10) catch return false;
+            if (now - at > lock_stale) cwd.deleteFile(io, marker) catch {};
+        }
+        return false;
+    }
+    defer cwd.deleteFile(io, marker) catch {};
+
+    var buf: [64]u8 = undefined;
+    const cur = cwd.readFile(io, lock, &buf) catch return false;
+    if (!std.mem.eql(u8, cur, seen)) return false; // someone else already took it
     cwd.writeFile(io, .{ .sub_path = lock, .data = body }) catch return false;
     return true;
 }
@@ -160,6 +209,40 @@ test "escape keeps safe characters and encodes the rest" {
     try testing.expectEqualStrings("%2E.", try escape(a, ".."));
     try testing.expectEqualStrings("a.b_c-d", try escape(a, "a.b_c-d"));
     try testing.expect(std.mem.indexOfScalar(u8, try escape(a, "../../etc"), '/') == null);
+}
+
+fn rep(a: Allocator, c: u8, n: usize) ![]u8 {
+    const b = try a.alloc(u8, n);
+    @memset(b, c);
+    return b;
+}
+
+test "component bounds long names and keeps them distinct" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    // Short names are exactly what `escape` gave before.
+    try testing.expectEqualStrings("feature%2Fx", try component(a, "feature/x"));
+
+    const b1 = try std.mem.concat(a, u8, &.{ try rep(a, 'a', 120), "/", try rep(a, 'b', 127) });
+    const b2 = try std.mem.concat(a, u8, &.{ try rep(a, 'a', 120), "/", try rep(a, 'b', 126), "c" });
+    const c1 = try component(a, b1);
+    const c2 = try component(a, b2);
+    try testing.expect(c1.len <= max_component);
+    try testing.expect(!std.mem.eql(u8, c1, c2));
+    try testing.expectEqualStrings(c1, try component(a, b1));
+    // Room for the longest suffixes within NAME_MAX.
+    try testing.expect(c1.len + ".tmp.4194304".len <= 255);
+    try testing.expect(c1.len + ".lock.take".len <= 255);
+    // A cut never lands inside a %XX triple, whatever the alignment.
+    for (0..3) |pad| {
+        const s = try std.fmt.allocPrint(a, "{s}{s}", .{ try rep(a, 'x', 150), try rep(a, '/', 100) });
+        const n = try component(a, s[pad..]);
+        const tilde = std.mem.lastIndexOfScalar(u8, n, '~').?;
+        try testing.expect(tilde < 3 or n[tilde - 1] != '%' and n[tilde - 2] != '%');
+    }
+    // A name that merely looks shortened is escaped, so it cannot collide.
+    try testing.expectEqualStrings("a%7E0123", try component(a, "a~0123"));
 }
 
 test "recordPath never escapes the cache dir" {
@@ -334,4 +417,33 @@ test "lock is exclusive until stale or unlocked" {
     try tmp.dir.writeFile(io, .{ .sub_path = "x/rec.lock", .data = "garbage" });
     _ = lock;
     try testing.expect(tryLock(a, io, path, now + 34));
+}
+
+test "stale takeover goes to one caller" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "x");
+    const root = try tmp.dir.realPathFileAlloc(io, "x", a);
+    const path = try std.fs.path.join(a, &.{ root, "rec" });
+    const lock = try std.fmt.allocPrint(a, "{s}.lock", .{path});
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "x/rec.lock", .data = "100\n" });
+    // Two takers both judged "100\n" stale. The first wins; the second finds
+    // the lock already replaced and must back off.
+    try testing.expect(takeOver(a, io, lock, "100\n", "200\n", 200));
+    try testing.expect(!takeOver(a, io, lock, "100\n", "201\n", 201));
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("200\n", try tmp.dir.readFile(io, "x/rec.lock", &buf));
+    // The marker is gone afterwards, so a later honest takeover can proceed.
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "x/rec.lock.take", .{}));
+
+    // A live marker blocks a taker; a stale one is cleared for the next try.
+    try tmp.dir.writeFile(io, .{ .sub_path = "x/rec.lock.take", .data = "200\n" });
+    try testing.expect(!takeOver(a, io, lock, "200\n", "210\n", 210));
+    try testing.expect(!takeOver(a, io, lock, "200\n", "300\n", 300));
+    try testing.expect(takeOver(a, io, lock, "200\n", "301\n", 301));
 }
