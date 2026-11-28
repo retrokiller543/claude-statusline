@@ -62,6 +62,35 @@ pub fn findGitDir(arena: Allocator, io: std.Io, start: []const u8) ?GitDir {
     return .{ .git_dir = loc.git_dir, .common_dir = common };
 }
 
+/// The main working tree's root: the parent of the common dir, when that is a
+/// `.git` directory. Null for bare repositories.
+pub fn mainRoot(gd: GitDir) ?[]const u8 {
+    if (!std.mem.eql(u8, std.fs.path.basename(gd.common_dir), ".git")) return null;
+    return std.fs.path.dirname(gd.common_dir);
+}
+
+/// Absolute paths of the directories under `<root>/.claude/worktrees/`, sorted
+/// by name. Empty on any error. Entries are not opened.
+pub fn claudeWorktrees(arena: Allocator, io: std.Io, root: []const u8) [][]const u8 {
+    const dir_path = std.fs.path.join(arena, &.{ root, ".claude", "worktrees" }) catch return &.{};
+    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return &.{};
+    defer dir.close(io);
+
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (it.next(io) catch return &.{}) |e| {
+        if (e.kind != .directory) continue;
+        const p = std.fs.path.join(arena, &.{ dir_path, e.name }) catch return &.{};
+        out.append(arena, p) catch return &.{};
+    }
+    std.mem.sort([]const u8, out.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    return out.items;
+}
+
 /// Branch name straight out of `.git/HEAD`. Forking `git symbolic-ref` costs
 /// more CPU than this entire program, for a string sitting in a file.
 pub fn readBranch(arena: Allocator, io: std.Io, start: []const u8) ?[]const u8 {
@@ -306,4 +335,34 @@ test "originUrl decodes quotes and comments" {
         const got = originUrl(a, io, root);
         if (c.want) |w| try testing.expectEqualStrings(w, got.?) else try testing.expect(got == null);
     }
+}
+
+test mainRoot {
+    try testing.expectEqualStrings("/r", mainRoot(.{ .git_dir = "/r/.git", .common_dir = "/r/.git" }).?);
+    try testing.expectEqualStrings("/r", mainRoot(.{ .git_dir = "/r/.git/worktrees/x", .common_dir = "/r/.git" }).?);
+    try testing.expect(mainRoot(.{ .git_dir = "/r/repo.git", .common_dir = "/r/repo.git" }) == null);
+}
+
+test claudeWorktrees {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    try d.createDirPath(io, "r/.claude/worktrees/b");
+    try d.createDirPath(io, "r/.claude/worktrees/a");
+    try d.writeFile(io, .{ .sub_path = "r/.claude/worktrees/c", .data = "x" });
+    const root = try d.realPathFileAlloc(io, "r", a);
+
+    const got = claudeWorktrees(a, io, root);
+    try testing.expectEqual(@as(usize, 2), got.len);
+    try testing.expectEqualStrings(try std.fs.path.join(a, &.{ root, ".claude/worktrees/a" }), got[0]);
+    try testing.expectEqualStrings(try std.fs.path.join(a, &.{ root, ".claude/worktrees/b" }), got[1]);
+
+    try d.createDirPath(io, "empty");
+    const none = claudeWorktrees(a, io, try d.realPathFileAlloc(io, "empty", a));
+    try testing.expectEqual(@as(usize, 0), none.len);
 }
