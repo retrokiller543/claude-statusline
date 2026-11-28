@@ -1,0 +1,1 @@
+{"data":{"repository":{"pullRequests":{"nodes":[{"number":42,"url":"https://github.com/acme/widgets/pull/42","isDraft":false,"reviewDecision":"APPROVED","commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}]}}}}

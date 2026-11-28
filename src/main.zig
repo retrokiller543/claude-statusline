@@ -121,4 +121,6 @@ test {
     _ = @import("pr/forge.zig");
     _ = @import("pr/cache.zig");
     _ = @import("pr/segment.zig");
+    _ = @import("pr/http.zig");
+    _ = @import("pr/github.zig");
 }
