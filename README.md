@@ -107,7 +107,7 @@ Twelve are built in: `light` `dark` `gruvbox` `gruvbox-light` `nord` `mocha`
 `light` and `dark` are deliberately desaturated — standard ANSI greens and
 blues glare on a white terminal and light grays vanish into it outright.
 
-Adding one is a single row in the table at the top of `statusline.zig`. No
+Adding one is a single row in the table at the top of `src/theme.zig`. No
 logic changes.
 
 There is no terminal-background auto-detection, and there won't be: it needs an

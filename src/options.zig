@@ -1,0 +1,79 @@
+//! Command-line options. `Opt` is plain data owned by `main`; everything else
+//! receives it by pointer, so there is no module-level state to reset.
+
+const std = @import("std");
+const theme = @import("theme.zig");
+
+pub const default_layout = "5h,7d,model,ctx,cache,cost / dir,branch,diff,dur / effort,think,fast,style";
+
+pub const max_bar_width = 40;
+
+pub const Opt = struct {
+    layout: []const u8 = default_layout,
+    width: usize = 11,
+    theme: theme.Palette = undefined,
+    bar: theme.BarStyle = undefined,
+    /// Set when an argument was rejected. Surfaced on the statusline itself,
+    /// because stderr from a statusline command is swallowed by the client and
+    /// a silently-dropped flag is indistinguishable from a broken build.
+    err: ?[]const u8 = null,
+
+    fn fail(self: *Opt, msg: []const u8) void {
+        if (self.err == null) self.err = msg;
+        // Keep rendering with defaults so the statusline still says *something*.
+        // The first row of each table is the default, by definition.
+        self.theme = theme.themes[0][1];
+        self.bar = theme.bar_styles[0][1];
+    }
+};
+
+pub const usage =
+    \\statusline — a Claude Code statusline
+    \\
+    \\Reads the session JSON on stdin, writes the statusline to stdout.
+    \\
+    \\  --theme NAME       color scheme (default: light)
+    \\  --bar SHAPE        block | hairline | dots (default: block)
+    \\  --bar-width N      cells per bar, 4..40 (default: 11)
+    \\  --layout SPEC      '/' separates lines, ',' separates segments
+    \\  --list             print available themes, shapes and segments
+    \\  -h, --help         this text
+    \\
+    \\Default layout:
+    \\
+;
+
+pub fn parseArgs(opt: *Opt, argv: []const [:0]const u8) void {
+    var theme_name: []const u8 = "light";
+    var bar_name: []const u8 = "block";
+
+    var i: usize = 1;
+    while (i < argv.len) : (i += 1) {
+        const a = argv[i];
+        // Every flag below takes a value; grab it once and complain once.
+        const val: ?[]const u8 = if (i + 1 < argv.len) argv[i + 1] else null;
+
+        if (eq(a, "--theme")) {
+            theme_name = val orelse return opt.fail("--theme needs a value");
+            i += 1;
+        } else if (eq(a, "--bar")) {
+            bar_name = val orelse return opt.fail("--bar needs a value");
+            i += 1;
+        } else if (eq(a, "--layout")) {
+            opt.layout = val orelse return opt.fail("--layout needs a value");
+            i += 1;
+        } else if (eq(a, "--bar-width")) {
+            const v = val orelse return opt.fail("--bar-width needs a value");
+            opt.width = std.fmt.parseInt(usize, v, 10) catch return opt.fail("--bar-width is not a number");
+            if (opt.width < 4 or opt.width > max_bar_width) return opt.fail("--bar-width out of range 4..40");
+            i += 1;
+        } else return opt.fail("unknown flag");
+    }
+
+    opt.theme = theme.lookup(theme.themes, theme_name) orelse return opt.fail("unknown --theme");
+    opt.bar = theme.lookup(theme.bar_styles, bar_name) orelse return opt.fail("unknown --bar");
+}
+
+pub fn eq(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}

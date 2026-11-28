@@ -17,7 +17,7 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - run: zig fmt --check statusline.zig build.zig
+      - run: zig fmt --check src build.zig
       # Only Ubuntu runners ship shellcheck, and the scripts are the same on
       # both, so there is nothing to gain from installing it twice.
       - if: runner.os == 'Linux'
