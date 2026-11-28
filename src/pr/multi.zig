@@ -192,48 +192,78 @@ fn trial(scratch: []u8, o: prim.Out, e: Entry, with_label: bool) ?[]const u8 {
     return w.buffered();
 }
 
+/// Entries still owed to the display: queued, or hidden because no line could
+/// ever hold them and so only counted in `+N`.
+pub fn pending(c: *const segments.Ctx) bool {
+    const q = c.prs_queue orelse return false;
+    return c.prs_next < q.len or c.prs_hidden > 0;
+}
+
+/// Wider than the widest budget any prs line could offer.
+fn overwide(scratch: []u8, o: prim.Out, e: Entry, widest: ?usize) bool {
+    const w = widest orelse return false;
+    const text = trial(scratch, o, e, true) orelse return true;
+    return prim.visibleWidth(text) > w;
+}
+
 /// Writes one line's worth of the queue at the current position: entries are
 /// measured before they are placed, so none is ever cut. A line that takes
 /// nothing writes nothing and leaves the counters alone, so the next line can
 /// try again. `budget` null means "no width known": three PRs, then `+N`.
+/// An entry wider than `prs_widest` could never be placed, so it is skipped
+/// and counted in `+N`, which closes the last line that carries PRs.
 pub fn place(c: *segments.Ctx, budget: ?usize) !void {
     const q = c.prs_queue orelse return;
-    if (c.prs_next >= q.len or c.prs_lines >= max_lines) return;
+    if (!pending(c) or c.prs_lines >= max_lines) return;
     const o = c.out;
     const last_line = budget == null or c.prs_lines + 1 == max_lines;
 
     var scratch: [2048]u8 = undefined;
     var used: usize = 0;
     var placed: usize = 0;
+    var prev_group: u16 = 0;
     while (c.prs_next < q.len) {
         if (budget == null and placed == max_lines) break;
         const e = q[c.prs_next];
-        const new_group = placed == 0 or e.group != q[c.prs_next - 1].group;
+        if (overwide(&scratch, o, e, c.prs_widest)) {
+            c.prs_hidden += 1;
+            c.prs_next += 1;
+            continue;
+        }
+        const new_group = placed == 0 or e.group != prev_group;
         const gap: []const u8 = if (placed == 0) "" else if (new_group) group_gap else pr_gap;
         const text = trial(&scratch, o, e, new_group) orelse break;
         const after = used + prim.visibleWidth(gap) + prim.visibleWidth(text);
         if (budget) |b| {
-            // On the last line the `+N` has to fit behind the entry too.
-            const rest = q.len - c.prs_next - 1;
-            const more = if (last_line and rest > 0) overflowWidth(rest) else 0;
+            // When this entry ends the line for good, `+N` has to fit behind it.
+            var later: usize = 0;
+            var scan_scratch: [2048]u8 = undefined;
+            for (q[c.prs_next + 1 ..]) |r| later += @intFromBool(!overwide(&scan_scratch, o, r, c.prs_widest));
+            const rest = q.len - c.prs_next - 1 + c.prs_hidden;
+            const more = if ((last_line or later == 0) and rest > 0) overflowWidth(rest) else 0;
             if (after + more > b) break;
         }
         if (gap.len > 0) try prim.fg(o, o.p.dim, gap);
         try o.w.writeAll(text);
         used = after;
         placed += 1;
+        prev_group = e.group;
         c.prs_next += 1;
     }
 
-    const rest = q.len - c.prs_next;
-    if (last_line and rest > 0) {
+    const rest = q.len - c.prs_next + c.prs_hidden;
+    if (rest > 0 and (last_line or c.prs_next >= q.len)) {
         var nb: [16]u8 = undefined;
         const n = try std.fmt.bufPrint(&nb, "{s}+{d}", .{ if (placed > 0) " " else "", rest });
         if (budget == null or used + n.len <= budget.?) {
             try prim.fg(o, o.p.dim, n);
             placed += 1; // the line carries something
+            c.prs_next = q.len;
+            c.prs_hidden = 0;
+        } else if (last_line) {
+            c.prs_next = q.len;
+            c.prs_hidden = 0;
         }
-        c.prs_next = q.len;
     }
     if (placed > 0) c.prs_lines = if (budget == null) max_lines else c.prs_lines + 1;
 }
@@ -535,6 +565,37 @@ test "place puts +N on the third line" {
     try testing.expectEqualStrings("", got[3]);
     try testing.expectEqual(@as(u8, 3), c.prs_lines);
     try testing.expectEqual(es.len, c.prs_next);
+}
+
+test "place skips an over-wide entry and counts it in +N, order kept" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const opt: @import("../options.zig").Opt = .{};
+    const es = [_]Entry{ ent("a", null, 1, 0), ent("averylongrepositoryname", null, 2, 1), ent("c", null, 3, 2) };
+    var c = placeCtx(ar.allocator(), &es, &w, &opt);
+    c.prs_widest = 20;
+    const got = try placeLines(ar.allocator(), &c, &w, &.{ 40, 40 });
+    try testing.expectEqualStrings("a #1 review  c #3 review +1", got[0]);
+    try testing.expectEqualStrings("", got[1]);
+    try testing.expectEqual(@as(u8, 1), c.prs_lines);
+    try testing.expect(!pending(&c));
+}
+
+test "place shows +N on the final line even before the third" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const opt: @import("../options.zig").Opt = .{};
+    const es = [_]Entry{ ent("a", null, 1, 0), ent("b", null, 2, 1), ent("averylongrepositoryname", null, 3, 2) };
+    var c = placeCtx(ar.allocator(), &es, &w, &opt);
+    c.prs_widest = 20;
+    const got = try placeLines(ar.allocator(), &c, &w, &.{ 14, 14 });
+    try testing.expectEqualStrings("a #1 review", got[0]);
+    try testing.expectEqualStrings("b #2 review +1", got[1]);
+    try testing.expectEqual(@as(u8, 2), c.prs_lines);
 }
 
 test "place without a budget shows three PRs then +N" {

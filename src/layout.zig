@@ -29,6 +29,7 @@ pub fn render(c: *segments.Ctx) !void {
         try out.writeByte('\n');
     }
 
+    if (rightEdge(o)) |t| c.prs_widest = t -| 1;
     var lines = std.mem.splitScalar(u8, o.opt.layout, '/');
     var li: usize = 0;
     while (lines.next()) |line| : (li += 1) {
@@ -79,7 +80,7 @@ pub fn render(c: *segments.Ctx) !void {
     }
 
     // Whatever is still queued goes on right-only lines below the layout.
-    while (c.prs_queue != null and c.prs_next < c.prs_queue.?.len and c.prs_lines < 3) {
+    while (multi.pending(c) and c.prs_lines < 3) {
         const mark = out.end;
         if (!try rightAligned(c, mark, 0)) break;
         try out.writeByte('\n');

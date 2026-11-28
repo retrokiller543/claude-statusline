@@ -246,5 +246,19 @@ $(prs_payload | env -u COLUMNS "$BIN" --layout 'dir > prs' | grep -c '+1')"
 check "a layout without prs emits no extra lines" 3 \
   "$(prs_payload | COLUMNS=60 bare --layout 'model,dir / dir > pr / dir' | wc -l | tr -d ' ')"
 
+# An entry no line can hold is counted in +N, never dropped silently.
+longname=averyveryveryveryveryveryveryverylongrepositoryname
+mkrepo "$longname" master "$longname"
+seed $longname master 55
+long_payload() {
+  printf '{ "cwd": "%s/infra", "workspace": { "current_dir": "%s/infra", "added_dirs": ["%s/web", "%s/%s", "%s/tools"] } }\n' \
+    "$TMP" "$TMP" "$TMP" "$TMP" "$longname" "$TMP"
+}
+out="$(long_payload | COLUMNS=60 bare --layout 'model / dir > prs / dir')"
+check "an unplaceable PR shows up in +N" "1 1" \
+  "$(printf '%s\n' "$out" | grep -c '+1') $([ "$(printf '%s\n' "$out" | widest)" -le 56 ] && echo 1 || echo 0)"
+check "the placeable PRs around it are still shown" 1 \
+  "$(printf '%s\n' "$out" | grep -c 'tools #44')"
+
 [ "$fail" -eq 0 ] || { echo "smoke: FAILED" >&2; exit 1; }
 echo "smoke: all checks passed"

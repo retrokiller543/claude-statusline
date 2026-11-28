@@ -60,6 +60,10 @@ pub const Ctx = struct {
     prs_queue: ?[]multi.Entry = null,
     prs_next: usize = 0,
     prs_lines: u8 = 0,
+    /// PRs skipped because no line could ever hold them; counted in `+N`.
+    prs_hidden: usize = 0,
+    /// Widest budget any prs line could offer; null when no width is known.
+    prs_widest: ?usize = null,
     /// Set by the layout while it renders a right group, so `prs` there can
     /// size itself to what is left of the line.
     prs_right: ?PrsRight = null,
