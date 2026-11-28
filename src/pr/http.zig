@@ -26,29 +26,32 @@ pub fn checkStatus(status: std.http.Status) Error!void {
     if (status.class() != .success) return error.HttpStatus;
 }
 
-/// Builds the fetch options. The Authorization header is privileged, so std
-/// strips it if a redirect ever leaves the host; redirects are not followed
-/// at all (a 3xx surfaces as HttpStatus). `hdrs` must outlive the call.
+/// Builds the fetch options. Redirects are not followed at all (a 3xx
+/// surfaces as HttpStatus), so the token only ever reaches the URL given.
+/// It goes in `headers.authorization`: std 0.17.1 keeps `privileged_headers`
+/// but never writes them to the wire. With no token, `.omit` stops std from
+/// deriving basic auth from URL userinfo. `hdrs` must outlive the call.
 pub fn fetchOptions(
     url: []const u8,
     payload: ?[]const u8,
     auth_value: ?[]const u8,
     out: *std.Io.Writer,
-    hdrs: *[3]std.http.Header,
+    hdrs: *[2]std.http.Header,
 ) std.http.Client.FetchOptions {
     hdrs.* = .{
         .{ .name = "Accept", .value = "application/json" },
         .{ .name = "Content-Type", .value = "application/json" },
-        .{ .name = "Authorization", .value = auth_value orelse "" },
     };
     return .{
         .location = .{ .url = url },
         .payload = payload,
         .response_writer = out,
         .redirect_behavior = .unhandled,
-        .headers = .{ .user_agent = .{ .override = "claude-statusline" } },
+        .headers = .{
+            .user_agent = .{ .override = "claude-statusline" },
+            .authorization = if (auth_value) |v| .{ .override = v } else .omit,
+        },
         .extra_headers = if (payload != null) hdrs[0..2] else hdrs[0..1],
-        .privileged_headers = if (auth_value != null) hdrs[2..3] else &.{},
     };
 }
 
@@ -74,13 +77,13 @@ pub const Http = struct {
     }
 
     // std.http.Client.fetch exposes no per-request timeout (only
-    // ConnectTcpOptions.timeout, unreachable from fetch), so the refresher's
-    // 30 s lock staleness is the backstop against a hung request.
+    // ConnectTcpOptions.timeout, unreachable from fetch), so the refresher
+    // arms SIGALRM against a hung request.
     fn send(self: *Http, url: []const u8, payload: ?[]const u8) ![]const u8 {
         const buf = try self.arena.alloc(u8, max_response);
         var out: std.Io.Writer = .fixed(buf);
         const av: ?[]const u8 = if (self.auth) |a| try authHeader(self.arena, a) else null;
-        var hdrs: [3]std.http.Header = undefined;
+        var hdrs: [2]std.http.Header = undefined;
         const res = self.client.fetch(fetchOptions(url, payload, av, &out, &hdrs)) catch |e| switch (e) {
             error.WriteFailed => return error.ResponseTooLarge,
             else => return e,
@@ -98,18 +101,17 @@ test "authHeader rejects CR and LF in the token" {
     try std.testing.expectError(error.BadToken, authHeader(a, .{ .scheme = .token, .value = "a\nb" }));
 }
 
-test "fetchOptions keeps the token privileged and refuses redirects" {
+test "fetchOptions sends the token in an emitted header and refuses redirects" {
     var w: std.Io.Writer.Discarding = .init(&.{});
-    var hdrs: [3]std.http.Header = undefined;
+    var hdrs: [2]std.http.Header = undefined;
     const o = fetchOptions("http://x/y", "{}", "Bearer t", &w.writer, &hdrs);
     try std.testing.expectEqual(std.http.Client.Request.RedirectBehavior.unhandled, o.redirect_behavior.?);
-    try std.testing.expect(o.headers.authorization == .default);
-    try std.testing.expectEqual(@as(usize, 1), o.privileged_headers.len);
-    try std.testing.expectEqualStrings("Authorization", o.privileged_headers[0].name);
-    try std.testing.expectEqualStrings("Bearer t", o.privileged_headers[0].value);
+    // std 0.17.1 stores `privileged_headers` but never writes them out.
+    try std.testing.expectEqual(@as(usize, 0), o.privileged_headers.len);
+    try std.testing.expectEqualStrings("Bearer t", o.headers.authorization.override);
     for (o.extra_headers) |h| try std.testing.expect(!std.ascii.eqlIgnoreCase(h.name, "authorization"));
     const none = fetchOptions("http://x/y", null, null, &w.writer, &hdrs);
-    try std.testing.expectEqual(@as(usize, 0), none.privileged_headers.len);
+    try std.testing.expect(none.headers.authorization == .omit);
     try std.testing.expectEqual(@as(usize, 1), none.extra_headers.len);
 }
 

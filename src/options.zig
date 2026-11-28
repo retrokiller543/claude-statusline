@@ -53,6 +53,7 @@ pub const usage =
     \\  --right-margin N   columns kept free right of a '>' group, 0..40 (default: 0)
     \\  --layout SPEC      '/' separates lines, ',' separates segments
     \\  --forge SPEC       HOST=KIND[@URL], KIND github|forgejo|bitbucket; repeatable, max 8
+    \\  --pr-debug         fetch PR status for the current directory and explain
     \\  --list             print available themes, shapes and segments
     \\  -h, --help         this text
     \\

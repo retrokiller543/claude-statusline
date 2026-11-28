@@ -22,6 +22,7 @@ const options = @import("options.zig");
 const segments = @import("segments.zig");
 const layout = @import("layout.zig");
 const draw = @import("draw.zig");
+const refresh = @import("pr/refresh.zig");
 
 // ── main ────────────────────────────────────────────────────────────────────
 
@@ -39,6 +40,23 @@ fn listOptions(io: std.Io) !void {
     try o.flush();
 }
 
+/// `--pr-debug [--forge V]...`: any other flag is an error.
+fn prDebug(arena: std.mem.Allocator, environ: std.process.Environ, args: []const [:0]const u8) !void {
+    var rt: std.Io.Threaded = .init(std.heap.page_allocator, .{ .environ = environ });
+    const io = rt.io();
+    var rest: std.ArrayList([]const u8) = .empty;
+    for (args) |a| if (!std.mem.eql(u8, a, "--pr-debug")) try rest.append(arena, a);
+    const overrides = refresh.parseOverrides(arena, rest.items) orelse {
+        var buf: [256]u8 = undefined;
+        var fw = std.Io.File.stderr().writer(io, &buf);
+        try fw.interface.writeAll("statusline: --pr-debug takes only --forge HOST=KIND[@URL]\n");
+        try fw.interface.flush();
+        std.process.exit(2);
+    };
+    const cwd = try std.process.currentPathAlloc(io, arena);
+    try refresh.debug(arena, io, environ, cwd, overrides);
+}
+
 /// `Init.Minimal` rather than the full `Init`: the latter parses the whole
 /// environment into a map and initializes preopens before main is entered,
 /// which is more work than everything below it put together.
@@ -50,9 +68,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const io = threaded.io();
 
     const argv = try init.args.toSlice(arena);
-    // The detached PR refresher the `pr` segment spawns. Not implemented yet.
-    if (argv.len > 1 and std.mem.eql(u8, argv[1], "--refresh-pr")) return;
+    // The detached PR refresher the `pr` segment spawns. Unlike a render it
+    // needs to allocate, resolve hosts and maybe spawn `gh`, so it gets a
+    // real `Io` with the real environment.
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "--refresh-pr")) {
+        var rt: std.Io.Threaded = .init(std.heap.page_allocator, .{ .environ = init.environ });
+        refresh.run(arena, rt.io(), init.environ, argv[2..]);
+        return;
+    }
     for (argv[1..]) |a| {
+        if (std.mem.eql(u8, a, "--pr-debug")) return prDebug(arena, init.environ, argv[1..]);
         if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
             var buf: [2048]u8 = undefined;
             var fw = std.Io.File.stdout().writer(io, &buf);
@@ -126,4 +151,5 @@ test {
     _ = @import("pr/forgejo.zig");
     _ = @import("pr/bitbucket.zig");
     _ = @import("pr/auth.zig");
+    _ = @import("pr/refresh.zig");
 }

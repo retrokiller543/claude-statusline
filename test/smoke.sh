@@ -159,8 +159,11 @@ lockcache="$TMP/lockcache"
 rc="$(pr_payload "$TMP/repo" | env -u STATUSLINE_PR_NO_REFRESH -u GH_TOKEN -u GITHUB_TOKEN \
   XDG_CACHE_HOME="$lockcache" "$BIN" --layout pr --forge github.com=github@http://127.0.0.1:9 >/dev/null; echo $?)"
 check "pr with refresh allowed exits 0" 0 "$rc"
+# The refresher only runs after taking the lock, and it may already have
+# failed, written its record and unlocked by the time this looks.
+lockrec="$lockcache/claude-statusline/pr/github.com/acme/widgets/feature%2Fx"
 check "pr takes the refresh lock on an empty cache" 1 \
-  "$(test -f "$lockcache/claude-statusline/pr/github.com/acme/widgets/feature%2Fx.lock" && echo 1 || echo 0)"
+  "$(test -f "$lockrec.lock" || test -f "$lockrec" && echo 1 || echo 0)"
 
 git -C "$TMP/repo" checkout -q --detach
 check "pr on a detached HEAD renders nothing" 0 \
