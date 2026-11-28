@@ -1,0 +1,286 @@
+//! On-disk PR cache: one small record per repo+branch, plus a refresh lock.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const Allocator = std.mem.Allocator;
+const forge = @import("forge.zig");
+const git = @import("../git.zig");
+
+pub const Outcome = enum { ok, none, @"error" };
+pub const Record = struct { fetched_at: i64, outcome: Outcome, last: ?forge.Pr };
+
+const ttl_ok: i64 = 60;
+const ttl_error: i64 = 300;
+const lock_stale: i64 = 30;
+const max_record = 4096;
+
+pub fn cacheDir(arena: Allocator, environ: std.process.Environ) ?[]const u8 {
+    return cacheDirFrom(arena, environ.getPosix("XDG_CACHE_HOME"), environ.getPosix("HOME"), builtin.os.tag);
+}
+
+pub fn cacheDirFrom(arena: Allocator, xdg: ?[]const u8, home: ?[]const u8, os_tag: std.Target.Os.Tag) ?[]const u8 {
+    const sub = "claude-statusline/pr";
+    if (xdg) |x| if (x.len > 0) return std.fs.path.join(arena, &.{ x, sub }) catch null;
+    const h = home orelse return null;
+    if (h.len == 0) return null;
+    const mid = if (os_tag == .macos) "Library/Caches" else ".cache";
+    return std.fs.path.join(arena, &.{ h, mid, sub }) catch null;
+}
+
+pub fn escape(arena: Allocator, s: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (s, 0..) |c, i| {
+        const keep = std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or (c == '.' and i != 0);
+        if (keep) {
+            try out.append(arena, c);
+        } else {
+            try out.print(arena, "%{X:0>2}", .{c});
+        }
+    }
+    return out.items;
+}
+
+pub fn recordPath(arena: Allocator, dir: []const u8, repo: git.Repo, branch: []const u8) ![]const u8 {
+    return std.fs.path.join(arena, &.{
+        dir,
+        try escape(arena, repo.host),
+        try escape(arena, repo.owner),
+        try escape(arena, repo.name),
+        try escape(arena, branch),
+    });
+}
+
+pub fn parse(arena: Allocator, body: []const u8) ?Record {
+    var it = std.mem.splitScalar(u8, body, '\n');
+    const first = std.mem.trimEnd(u8, it.next() orelse return null, "\r");
+    if (!std.mem.eql(u8, first, "v1")) return null;
+
+    var fetched_at: ?i64 = null;
+    var outcome: ?Outcome = null;
+    var number: ?u64 = null;
+    var url: ?[]const u8 = null;
+    var review: ?forge.Review = null;
+    var ci: ?forge.Ci = null;
+    while (it.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+        const key = line[0..sp];
+        const val = line[sp + 1 ..];
+        if (std.mem.eql(u8, key, "fetched_at")) {
+            fetched_at = std.fmt.parseInt(i64, val, 10) catch return null;
+        } else if (std.mem.eql(u8, key, "outcome")) {
+            outcome = std.meta.stringToEnum(Outcome, val) orelse return null;
+        } else if (std.mem.eql(u8, key, "number")) {
+            number = std.fmt.parseInt(u64, val, 10) catch return null;
+        } else if (std.mem.eql(u8, key, "url")) {
+            if (val.len == 0) return null;
+            url = arena.dupe(u8, val) catch return null;
+        } else if (std.mem.eql(u8, key, "review")) {
+            review = std.meta.stringToEnum(forge.Review, val) orelse return null;
+        } else if (std.mem.eql(u8, key, "ci")) {
+            ci = std.meta.stringToEnum(forge.Ci, val) orelse return null;
+        }
+    }
+    const out = outcome orelse return null;
+    var last: ?forge.Pr = null;
+    if (number != null and url != null and review != null and ci != null) {
+        last = .{ .number = number.?, .url = url.?, .review = review.?, .ci = ci.? };
+    }
+    if (out == .ok and last == null) return null;
+    return .{ .fetched_at = fetched_at orelse return null, .outcome = out, .last = last };
+}
+
+pub fn format(w: *std.Io.Writer, rec: Record) !void {
+    if (rec.last) |p| {
+        for (p.url) |c| if (c == '\n' or c == '\r' or c == ' ') return error.InvalidUrl;
+    }
+    try w.print("v1\nfetched_at {d}\noutcome {s}\n", .{ rec.fetched_at, @tagName(rec.outcome) });
+    if (rec.last) |p| {
+        try w.print("number {d}\nurl {s}\nreview {s}\nci {s}\n", .{ p.number, p.url, @tagName(p.review), @tagName(p.ci) });
+    }
+}
+
+pub fn isStale(rec: Record, now: i64) bool {
+    const ttl: i64 = if (rec.outcome == .@"error") ttl_error else ttl_ok;
+    return now - rec.fetched_at > ttl;
+}
+
+pub fn read(arena: Allocator, io: std.Io, path: []const u8) ?Record {
+    var buf: [max_record]u8 = undefined;
+    const body = std.Io.Dir.cwd().readFile(io, path, &buf) catch return null;
+    return parse(arena, body);
+}
+
+pub fn writeAtomic(arena: Allocator, io: std.Io, path: []const u8, rec: Record) !void {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    try format(&aw.writer, rec);
+
+    const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(path)) |parent| try cwd.createDirPath(io, parent);
+    const tmp = try std.fmt.allocPrint(arena, "{s}.tmp.{d}", .{ path, std.posix.system.getpid() });
+    errdefer cwd.deleteFile(io, tmp) catch {};
+    try cwd.writeFile(io, .{ .sub_path = tmp, .data = aw.written() });
+    try cwd.rename(tmp, cwd, path, io);
+}
+
+pub fn tryLock(arena: Allocator, io: std.Io, path: []const u8, now: i64) bool {
+    const cwd = std.Io.Dir.cwd();
+    const lock = std.fmt.allocPrint(arena, "{s}.lock", .{path}) catch return false;
+    const body = std.fmt.allocPrint(arena, "{d}\n", .{now}) catch return false;
+    if (std.fs.path.dirname(path)) |parent| cwd.createDirPath(io, parent) catch return false;
+
+    if (cwd.writeFile(io, .{ .sub_path = lock, .data = body, .flags = .{ .exclusive = true } })) |_| {
+        return true;
+    } else |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return false,
+    }
+
+    var buf: [64]u8 = undefined;
+    const old = cwd.readFile(io, lock, &buf) catch return false;
+    if (std.fmt.parseInt(i64, std.mem.trim(u8, old, " \r\n"), 10)) |at| {
+        if (now - at <= lock_stale) return false;
+    } else |_| {}
+    cwd.writeFile(io, .{ .sub_path = lock, .data = body }) catch return false;
+    return true;
+}
+
+pub fn unlock(arena: Allocator, io: std.Io, path: []const u8) void {
+    const lock = std.fmt.allocPrint(arena, "{s}.lock", .{path}) catch return;
+    std.Io.Dir.cwd().deleteFile(io, lock) catch {};
+}
+
+const testing = std.testing;
+
+test "escape keeps safe characters and encodes the rest" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try testing.expectEqualStrings("feature%2Fx", try escape(a, "feature/x"));
+    try testing.expectEqualStrings("%2E.", try escape(a, ".."));
+    try testing.expectEqualStrings("a.b_c-d", try escape(a, "a.b_c-d"));
+    try testing.expect(std.mem.indexOfScalar(u8, try escape(a, "../../etc"), '/') == null);
+}
+
+test "recordPath never escapes the cache dir" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const p = try recordPath(a, "/c", .{ .host = "github.com", .owner = "grp/sub", .name = ".." }, "../../x");
+    try testing.expect(std.mem.indexOf(u8, p, "/../") == null);
+    try testing.expectEqualStrings("/c/github.com/grp%2Fsub/%2E./%2E.%2F..%2Fx", p);
+}
+
+test "cacheDirFrom picks XDG, then HOME per OS" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try testing.expectEqualStrings("/x/claude-statusline/pr", cacheDirFrom(a, "/x", "/h", .linux).?);
+    try testing.expectEqualStrings("/h/.cache/claude-statusline/pr", cacheDirFrom(a, null, "/h", .linux).?);
+    try testing.expectEqualStrings("/h/Library/Caches/claude-statusline/pr", cacheDirFrom(a, "", "/h", .macos).?);
+    try testing.expect(cacheDirFrom(a, null, null, .linux) == null);
+}
+
+fn roundTrip(a: Allocator, rec: Record) !Record {
+    var aw: std.Io.Writer.Allocating = .init(a);
+    try format(&aw.writer, rec);
+    return parse(a, aw.written()).?;
+}
+
+test "records round-trip" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pr: forge.Pr = .{ .number = 42, .url = "https://github.com/acme/widgets/pull/42", .review = .changes_requested, .ci = .success };
+
+    const ok = try roundTrip(a, .{ .fetched_at = 1764300000, .outcome = .ok, .last = pr });
+    try testing.expectEqual(@as(i64, 1764300000), ok.fetched_at);
+    try testing.expectEqual(Outcome.ok, ok.outcome);
+    try testing.expectEqual(@as(u64, 42), ok.last.?.number);
+    try testing.expectEqualStrings(pr.url, ok.last.?.url);
+    try testing.expectEqual(forge.Review.changes_requested, ok.last.?.review);
+    try testing.expectEqual(forge.Ci.success, ok.last.?.ci);
+
+    const none = try roundTrip(a, .{ .fetched_at = 5, .outcome = .none, .last = null });
+    try testing.expectEqual(Outcome.none, none.outcome);
+    try testing.expect(none.last == null);
+
+    const err = try roundTrip(a, .{ .fetched_at = 7, .outcome = .@"error", .last = pr });
+    try testing.expectEqual(Outcome.@"error", err.outcome);
+    try testing.expectEqual(@as(u64, 42), err.last.?.number);
+}
+
+test "parse rejects malformed records and ignores unknown keys" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try testing.expect(parse(a, "") == null);
+    try testing.expect(parse(a, "v1\nfetched_at x") == null);
+    try testing.expect(parse(a, "v0\nfetched_at 1\noutcome none\n") == null);
+    try testing.expect(parse(a, "fetched_at 1\noutcome none\n") == null);
+    try testing.expect(parse(a, "v1\noutcome none\n") == null);
+    try testing.expect(parse(a, "v1\nfetched_at 1\n") == null);
+    try testing.expect(parse(a, "v1\nfetched_at 1\noutcome ok\nnumber 4\nurl https://x/4\n") == null);
+    const r = parse(a, "v1\nfetched_at 1\nfuture thing\noutcome none\n").?;
+    try testing.expectEqual(Outcome.none, r.outcome);
+}
+
+test "format rejects a url that could corrupt the record" {
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    const bad: forge.Pr = .{ .number = 1, .url = "http://x\nci success", .review = .pending, .ci = .none };
+    try testing.expectError(error.InvalidUrl, format(&w, .{ .fetched_at = 1, .outcome = .ok, .last = bad }));
+}
+
+test "isStale honours per-outcome ttl" {
+    const ok: Record = .{ .fetched_at = 1000, .outcome = .ok, .last = null };
+    try testing.expect(!isStale(ok, 1059));
+    try testing.expect(isStale(ok, 1061));
+    const e: Record = .{ .fetched_at = 1000, .outcome = .@"error", .last = null };
+    try testing.expect(!isStale(e, 1299));
+    try testing.expect(isStale(e, 1301));
+}
+
+test "writeAtomic then read, and missing file reads null" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const path = try std.fs.path.join(a, &.{ root, "h", "o", "n", "b" });
+
+    try testing.expect(read(a, io, path) == null);
+    const pr: forge.Pr = .{ .number = 9, .url = "https://h/9", .review = .draft, .ci = .pending };
+    try writeAtomic(a, io, path, .{ .fetched_at = 11, .outcome = .ok, .last = pr });
+    const got = read(a, io, path).?;
+    try testing.expectEqual(@as(u64, 9), got.last.?.number);
+    try writeAtomic(a, io, path, .{ .fetched_at = 12, .outcome = .none, .last = null });
+    try testing.expectEqual(@as(i64, 12), read(a, io, path).?.fetched_at);
+}
+
+test "lock is exclusive until stale or unlocked" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const path = try std.fs.path.join(a, &.{ root, "x", "rec" });
+
+    const now: i64 = 1000;
+    try testing.expect(tryLock(a, io, path, now));
+    try testing.expect(!tryLock(a, io, path, now + 5));
+    try testing.expect(tryLock(a, io, path, now + 31));
+    try testing.expect(!tryLock(a, io, path, now + 32));
+    unlock(a, io, path);
+    try testing.expect(tryLock(a, io, path, now + 33));
+
+    // An unparsable lock is treated as stale.
+    const lock = try std.fmt.allocPrint(a, "{s}.lock", .{path});
+    try tmp.dir.writeFile(io, .{ .sub_path = "x/rec.lock", .data = "garbage" });
+    _ = lock;
+    try testing.expect(tryLock(a, io, path, now + 34));
+}

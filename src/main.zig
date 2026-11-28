@@ -114,4 +114,5 @@ test {
     _ = @import("segments.zig");
     _ = @import("layout.zig");
     _ = @import("pr/forge.zig");
+    _ = @import("pr/cache.zig");
 }
