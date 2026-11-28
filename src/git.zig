@@ -25,15 +25,16 @@ fn resolveFrom(arena: Allocator, base: []const u8, rel: []const u8) ?[]const u8 
     return std.fs.path.join(arena, &.{ base, rel }) catch null;
 }
 
-/// Walk up from `start` to the nearest directory with a usable `.git`
-/// (directory, or a worktree/submodule file saying `gitdir: <path>`), then
-/// follow `commondir` if the worktree has one.
-pub fn findGitDir(arena: Allocator, io: std.Io, start: []const u8) ?GitDir {
+const Located = struct { git_dir: []const u8, head: []const u8 };
+
+/// Walk up from `start` to the nearest directory whose `.git` (directory, or
+/// a worktree/submodule file saying `gitdir: <path>`) has a readable HEAD.
+/// This is the whole cost of `readBranch`; nothing else is touched.
+fn locate(arena: Allocator, io: std.Io, start: []const u8) ?Located {
     var p = start;
     while (true) {
         var git_dir: []const u8 = std.fs.path.join(arena, &.{ p, ".git" }) catch return null;
 
-        // In a worktree or submodule, .git is a file: "gitdir: /real/path".
         if (readSmall(arena, io, git_dir)) |body| {
             if (std.mem.indexOfScalar(u8, body, ':')) |i| {
                 const target = std.mem.trim(u8, body[i + 1 ..], ws);
@@ -42,27 +43,30 @@ pub fn findGitDir(arena: Allocator, io: std.Io, start: []const u8) ?GitDir {
         }
 
         const head_path = std.fs.path.join(arena, &.{ git_dir, "HEAD" }) catch return null;
-        if (std.Io.Dir.cwd().access(io, head_path, .{})) {
-            var common = git_dir;
-            const cd_path = std.fs.path.join(arena, &.{ git_dir, "commondir" }) catch return null;
-            if (readSmall(arena, io, cd_path)) |body| {
-                const rel = std.mem.trim(u8, body, ws);
-                if (rel.len > 0) common = resolveFrom(arena, git_dir, rel) orelse return null;
-            }
-            return .{ .git_dir = git_dir, .common_dir = common };
-        } else |_| {}
+        if (readSmall(arena, io, head_path)) |head| return .{ .git_dir = git_dir, .head = head };
 
         p = std.fs.path.dirname(p) orelse return null;
     }
 }
 
+/// Like `locate`, then follows `commondir` (linked worktrees) to find where
+/// config lives. Only callers that need the config pay for the extra reads.
+pub fn findGitDir(arena: Allocator, io: std.Io, start: []const u8) ?GitDir {
+    const loc = locate(arena, io, start) orelse return null;
+    var common = loc.git_dir;
+    const cd_path = std.fs.path.join(arena, &.{ loc.git_dir, "commondir" }) catch return null;
+    if (readSmall(arena, io, cd_path)) |body| {
+        const rel = std.mem.trim(u8, body, ws);
+        if (rel.len > 0) common = resolveFrom(arena, loc.git_dir, rel) orelse return null;
+    }
+    return .{ .git_dir = loc.git_dir, .common_dir = common };
+}
+
 /// Branch name straight out of `.git/HEAD`. Forking `git symbolic-ref` costs
 /// more CPU than this entire program, for a string sitting in a file.
 pub fn readBranch(arena: Allocator, io: std.Io, start: []const u8) ?[]const u8 {
-    const gd = findGitDir(arena, io, start) orelse return null;
-    const head_path = std.fs.path.join(arena, &.{ gd.git_dir, "HEAD" }) catch return null;
-    const head = readSmall(arena, io, head_path) orelse return null;
-    const t = std.mem.trim(u8, head, ws);
+    const loc = locate(arena, io, start) orelse return null;
+    const t = std.mem.trim(u8, loc.head, ws);
     const prefix = "ref: refs/heads/";
     if (std.mem.startsWith(u8, t, prefix)) return t[prefix.len..];
     return if (t.len > 7) t[0..7] else t; // detached: short sha
