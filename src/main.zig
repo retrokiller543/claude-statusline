@@ -60,6 +60,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var opt: options.Opt = .{};
     options.parseArgs(&opt, argv);
+    if (init.environ.getAlloc(arena, "COLUMNS")) |v| {
+        opt.columns = std.fmt.parseInt(usize, v, 10) catch null;
+    } else |_| {}
 
     // A rejected flag is fatal at a terminal, where the alternative is hanging
     // on a stdin that is never going to arrive. Under the client it is not:

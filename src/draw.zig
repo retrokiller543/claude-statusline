@@ -18,6 +18,63 @@ pub fn fg(o: Out, c: theme.Rgb, s: []const u8) !void {
     try o.w.print("\x1b[38;2;{d};{d};{d}m{s}\x1b[0m", .{ c.r, c.g, c.b, s });
 }
 
+/// OSC 8 hyperlink around colored text. Terminals without support print the
+/// text alone.
+pub fn link(o: Out, url: []const u8, text_color: theme.Rgb, text: []const u8) !void {
+    try o.w.print("\x1b]8;;{s}\x1b\\", .{url});
+    try fg(o, text_color, text);
+    try o.w.writeAll("\x1b]8;;\x1b\\");
+}
+
+/// Terminal columns the bytes occupy: escape sequences (CSI, OSC) take none,
+/// every codepoint takes one, except emoji-presentation ones, which take two.
+pub fn visibleWidth(s: []const u8) usize {
+    var w: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == 0x1b and i + 1 < s.len) {
+            if (s[i + 1] == '[') {
+                i += 2;
+                while (i < s.len and (s[i] < 0x40 or s[i] > 0x7e)) i += 1;
+                i += 1;
+            } else if (s[i + 1] == ']') {
+                i += 2;
+                while (i < s.len) {
+                    if (s[i] == 0x07) {
+                        i += 1;
+                        break;
+                    }
+                    if (s[i] == 0x1b and i + 1 < s.len and s[i + 1] == '\\') {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else i += 2;
+            continue;
+        }
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        const end = @min(i + n, s.len);
+        const cp = std.unicode.utf8Decode(s[i..end]) catch 0xfffd;
+        w += if (isWide(cp)) 2 else 1;
+        i = end;
+    }
+    return w;
+}
+
+fn isWide(cp: u21) bool {
+    return switch (cp) {
+        0x1F000...0x1FAFF => true,
+        0x231A, 0x231B, 0x23E9...0x23EC, 0x23F0, 0x23F3 => true, // watch, hourglass, alarm clock, ...
+        0x23F1, 0x23F2 => true, // stopwatch, timer
+        0x2614, 0x2615, 0x2648...0x2653, 0x267F, 0x2693, 0x26A1, 0x26AA, 0x26AB => true,
+        0x26BD, 0x26BE, 0x26C4, 0x26C5, 0x26CE, 0x26D4, 0x26EA, 0x26F2, 0x26F3 => true,
+        0x26F5, 0x26FA, 0x26FD, 0x2705, 0x270A, 0x270B, 0x2728, 0x274C, 0x274E => true,
+        0x2753...0x2755, 0x2757, 0x2795...0x2797, 0x27B0, 0x27BF => true,
+        else => false,
+    };
+}
+
 /// Park a right-aligned percentage in a fixed 4-column slot, itself centered
 /// in the track. Fixed slot rather than centering the label directly, so the
 /// digits hold still as the number crosses 9%, 99%, 100%.
@@ -142,4 +199,13 @@ test tokens {
     try std.testing.expectEqualStrings("1M", try tokens(&b, 1_000_000));
     try std.testing.expectEqualStrings("1.5M", try tokens(&b, 1_500_000));
     try std.testing.expectEqualStrings("0k", try tokens(&b, 0));
+}
+
+test visibleWidth {
+    try std.testing.expectEqual(@as(usize, 5), visibleWidth("\x1b[38;2;1;2;3mhello\x1b[0m"));
+    try std.testing.expectEqual(@as(usize, 6), visibleWidth("\x1b]8;;https://x\x1b\\PR #42\x1b]8;;\x1b\\")); // OSC 8 link
+    try std.testing.expectEqual(@as(usize, 6), visibleWidth("\x1b]8;;https://x\x07PR #42\x1b]8;;\x07")); // BEL-terminated
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("⏰"));
+    try std.testing.expectEqual(@as(usize, 3), visibleWidth("━─●"));
+    try std.testing.expectEqual(@as(usize, 0), visibleWidth(""));
 }
