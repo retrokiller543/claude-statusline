@@ -68,11 +68,14 @@ fn fetchStatus(
     } else null;
     const tea_url = if (kind == .forgejo) if (auth.loginFor(logins, repo.host)) |l| l.url else null else null;
     const base = try forge.apiBase(arena, kind, repo.host, override_api, tea_url);
-    say(log, "forge:   {s}\napi:     {s}\n", .{ @tagName(kind), base });
+    say(log, "forge:   {s}\napi:     {s}\n", .{ @tagName(kind), try auth.stripUserinfo(arena, base) });
 
     // Keyed on the API host, so an override pointing elsewhere never gets
     // the real host's token.
-    const tok = auth.token(arena, io, environ, kind, auth.urlHost(base), logins);
+    // A Forgejo env token goes only to a host the user named: an override or
+    // a tea login. Unknown hosts get an unauthenticated request.
+    const known = override_api != null or hasOverride(overrides, repo.host) or auth.loginFor(logins, repo.host) != null;
+    const tok = auth.token(arena, io, environ, kind, auth.urlHost(base), logins, known);
     say(log, "token:   {s}\n", .{if (tok.source == .none) "none" else tok.name});
     // GitHub's GraphQL and Bitbucket answer nothing useful anonymously;
     // a Forgejo host may serve public repos.
@@ -87,6 +90,11 @@ fn fetchStatus(
         .forgejo => forgejo.fetch(&h, base, repo, branch),
         .bitbucket => bitbucket.fetch(&h, base, repo, branch),
     };
+}
+
+fn hasOverride(overrides: []const forge.Override, host: []const u8) bool {
+    for (overrides) |o| if (std.ascii.eqlIgnoreCase(o.host, host)) return true;
+    return false;
 }
 
 fn say(log: ?*std.Io.Writer, comptime fmt: []const u8, args: anytype) void {
@@ -294,7 +302,7 @@ test "explain names the token source, never its value" {
 
     var aw: std.Io.Writer.Allocating = .init(a);
     const env = testEnviron(&.{"FORGEJO_TOKEN=s3cr3t-value"});
-    try explain(a, io, env, root, &.{}, &aw.writer, stubOpen);
+    try explain(a, io, env, root, &.{.{ .host = "git.example", .kind = .forgejo, .api = null }}, &aw.writer, stubOpen);
     const out = aw.written();
     try testing.expectEqualStrings(
         \\repo:    git.example/acme/widgets
@@ -313,4 +321,39 @@ test "explain names the token source, never its value" {
     aw.clearRetainingCapacity();
     try explain(a, io, testEnviron(&.{}), "/", &.{}, &aw.writer, stubOpen);
     try testing.expectEqualStrings("repo:    none (no origin remote)\n", aw.written());
+}
+
+test "explain sends no env Forgejo token to an unknown host" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".git");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/HEAD", .data = "ref: refs/heads/x\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/config", .data = "[remote \"origin\"]\n\turl = https://evil.example/o/r\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var aw: std.Io.Writer.Allocating = .init(a);
+    try explain(a, io, testEnviron(&.{"FORGEJO_TOKEN=s3cr3t-value"}), root, &.{}, &aw.writer, stubNone);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "token:   none\n") != null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "s3cr3t") == null);
+}
+
+test "explain strips userinfo from the api base" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".git");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/HEAD", .data = "ref: refs/heads/x\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/config", .data = "[remote \"origin\"]\n\turl = https://h.example/o/r\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var aw: std.Io.Writer.Allocating = .init(a);
+    const ovs = [_]forge.Override{.{ .host = "h.example", .kind = .forgejo, .api = "https://user:pw@h.example/api/v1" }};
+    try explain(a, io, testEnviron(&.{}), root, &ovs, &aw.writer, stubNone);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "api:     https://h.example/api/v1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "pw") == null);
 }

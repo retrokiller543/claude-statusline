@@ -84,6 +84,14 @@ pub fn urlHost(url: []const u8) []const u8 {
     return s;
 }
 
+/// `url` without any `user:pass@` between the scheme and the path.
+pub fn stripUserinfo(arena: Allocator, url: []const u8) ![]const u8 {
+    const start = if (std.mem.find(u8, url, "://")) |i| i + 3 else 0;
+    const end = std.mem.findAnyPos(u8, url, start, "/?#") orelse url.len;
+    const at = std.mem.lastIndexOfScalar(u8, url[start..end], '@') orelse return url;
+    return std.fmt.allocPrint(arena, "{s}{s}", .{ url[0..start], url[start + at + 1 ..] });
+}
+
 pub fn loginFor(logins: []const TeaLogin, host: []const u8) ?TeaLogin {
     for (logins) |l| {
         if (std.ascii.eqlIgnoreCase(urlHost(l.url), host)) return l;
@@ -116,6 +124,9 @@ fn envToken(environ: std.process.Environ, names: []const []const u8) ?struct { [
     return null;
 }
 
+/// `known_host`: a `--forge` override or a tea login names this host. Forgejo
+/// is the fallback kind for every unknown host, so its env token (which is
+/// not host-scoped) is only sent to a known one.
 pub fn token(
     arena: Allocator,
     io: std.Io,
@@ -123,13 +134,15 @@ pub fn token(
     kind: forge.Forge,
     api_host: []const u8,
     logins: []const TeaLogin,
+    known_host: bool,
 ) Found {
     const names: []const []const u8 = switch (kind) {
         .github => &.{ "GH_TOKEN", "GITHUB_TOKEN" },
         .forgejo => &.{ "FORGEJO_TOKEN", "GITEA_TOKEN" },
         .bitbucket => &.{"BITBUCKET_TOKEN"},
     };
-    if (envToken(environ, names)) |t| return .{ .value = t[0], .source = .env, .name = t[1] };
+    const env_ok = kind != .forgejo or known_host;
+    if (env_ok) if (envToken(environ, names)) |t| return .{ .value = t[0], .source = .env, .name = t[1] };
     switch (kind) {
         .github => if (ghToken(arena, io, ghHost(api_host))) |t|
             return .{ .value = t, .source = .gh, .name = "gh" },
@@ -214,13 +227,13 @@ test "token: env precedence" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const env = testEnviron(&.{ "GITHUB_TOKEN=second", "GH_TOKEN=first", "GITEA_TOKEN=g", "BITBUCKET_TOKEN= bb\n" });
-    const gh = token(arena.allocator(), testing.io, env, .github, "api.github.com", &.{});
+    const gh = token(arena.allocator(), testing.io, env, .github, "api.github.com", &.{}, false);
     try testing.expectEqualStrings("first", gh.value.?);
     try testing.expectEqualStrings("GH_TOKEN", gh.name);
     try testing.expectEqual(Source.env, gh.source);
-    const fj = token(arena.allocator(), testing.io, env, .forgejo, "git.tosic.nu", &.{});
+    const fj = token(arena.allocator(), testing.io, env, .forgejo, "git.tosic.nu", &.{}, true);
     try testing.expectEqualStrings("GITEA_TOKEN", fj.name);
-    const bb = token(arena.allocator(), testing.io, env, .bitbucket, "api.bitbucket.org", &.{});
+    const bb = token(arena.allocator(), testing.io, env, .bitbucket, "api.bitbucket.org", &.{}, false);
     try testing.expectEqualStrings("bb", bb.value.?);
 }
 
@@ -229,14 +242,33 @@ test "token: forgejo falls back to tea, bitbucket to none" {
     defer arena.deinit();
     const l = try parseTeaConfig(arena.allocator(), sample);
     const env = testEnviron(&.{"FORGEJO_TOKEN="});
-    const fj = token(arena.allocator(), testing.io, env, .forgejo, "git.tosic.nu", l);
+    const fj = token(arena.allocator(), testing.io, env, .forgejo, "git.tosic.nu", l, true);
     try testing.expectEqualStrings("abc123", fj.value.?);
     try testing.expectEqual(Source.tea, fj.source);
     try testing.expectEqualStrings("tea", fj.name);
-    const none = token(arena.allocator(), testing.io, env, .forgejo, "code.example.org", l);
+    const none = token(arena.allocator(), testing.io, env, .forgejo, "code.example.org", l, false);
     try testing.expect(none.value == null);
     try testing.expectEqual(Source.none, none.source);
-    try testing.expect(token(arena.allocator(), testing.io, env, .bitbucket, "x", l).value == null);
+    try testing.expect(token(arena.allocator(), testing.io, env, .bitbucket, "x", l, false).value == null);
+}
+
+test "token: forgejo env token only goes to known hosts" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const l = try parseTeaConfig(arena.allocator(), sample);
+    const env = testEnviron(&.{"FORGEJO_TOKEN=envtok"});
+    // Unknown host: no token at all.
+    const unknown = token(arena.allocator(), testing.io, env, .forgejo, "evil.example", l, false);
+    try testing.expect(unknown.value == null);
+    try testing.expectEqual(Source.none, unknown.source);
+    // Known via an override (no tea login): env token.
+    const over = token(arena.allocator(), testing.io, env, .forgejo, "ghe.example", &.{}, true);
+    try testing.expectEqualStrings("envtok", over.value.?);
+    try testing.expectEqual(Source.env, over.source);
+    // Known via a tea login: env still beats the tea token.
+    const tea = token(arena.allocator(), testing.io, env, .forgejo, "git.tosic.nu", l, true);
+    try testing.expectEqualStrings("envtok", tea.value.?);
+    try testing.expectEqual(Source.env, tea.source);
 }
 
 test "helpers" {
