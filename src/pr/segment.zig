@@ -42,6 +42,11 @@ pub fn merge(rec: ?cache.Record, from_stdin: ?forge.Pr) ?forge.Pr {
 pub fn formatPr(o: prim.Out, p: forge.Pr) !void {
     var buf: [32]u8 = undefined;
     try prim.link(o, p.url, o.p.blue, try std.fmt.bufPrint(&buf, "PR #{d}", .{p.number}));
+    try marks(o, p);
+}
+
+/// The review state and CI dot after a PR's number, shared with `prs`.
+pub fn marks(o: prim.Out, p: forge.Pr) !void {
     switch (p.review) {
         .approved => try prim.fg(o, o.p.green, " ✓ approved"),
         .changes_requested => try prim.fg(o, o.p.red, " ✗ changes"),

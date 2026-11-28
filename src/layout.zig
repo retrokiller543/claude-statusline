@@ -3,6 +3,7 @@
 const std = @import("std");
 const segments = @import("segments.zig");
 const draw = @import("draw.zig");
+const multi = @import("pr/multi.zig");
 
 /// Per-line chrome. Deliberately not exposed as a flag: nobody retunes the
 /// separator, and putting it in the spec would make the spec ugly for everyone
@@ -45,7 +46,15 @@ pub fn render(c: *segments.Ctx) !void {
         if (split) |at| {
             const mark = out.end;
             var right_first = true;
+            // `prs` here sizes itself to what is left after the left group.
+            if (rightEdge(o)) |t| {
+                const left_w = draw.visibleWidth(out.buffer[line_mark..mark]);
+                c.prs_right = .{ .start = mark, .room = t -| left_w -| 1 };
+            } else {
+                c.prs_right = .{ .start = mark, .room = null };
+            }
             try group(c, st, line[at + 1 ..], &right_first);
+            c.prs_right = null;
             if (right_first) {
                 out.end = mark;
             } else {
@@ -63,8 +72,50 @@ pub fn render(c: *segments.Ctx) !void {
             }
         }
 
+        // A line with no right group of its own takes what `prs` has left.
+        if (split == null and !first) try continuation(c, line_mark);
+
         if (first) out.end = line_mark else try out.writeByte('\n');
     }
+
+    // Whatever is still queued goes on right-only lines below the layout.
+    while (c.prs_queue != null and c.prs_next < c.prs_queue.?.len and c.prs_lines < 3) {
+        const mark = out.end;
+        if (!try rightAligned(c, mark, 0)) break;
+        try out.writeByte('\n');
+    }
+}
+
+/// Where a right-aligned run ends, or null when there is no width.
+fn rightEdge(o: draw.Out) ?usize {
+    const cols = o.opt.columns orelse return null;
+    if (cols < 4 + o.opt.right_margin) return null;
+    return cols - 4 - o.opt.right_margin;
+}
+
+fn continuation(c: *segments.Ctx, line_mark: usize) !void {
+    const out = c.out.w;
+    if (c.prs_queue == null) return;
+    const left_w = draw.visibleWidth(out.buffer[line_mark..out.end]);
+    _ = try rightAligned(c, out.end, left_w);
+}
+
+/// Places queued PRs at the end of the output and right-aligns them after
+/// `left_w` columns of what is already on the line. Writes nothing and
+/// returns false when none fits.
+fn rightAligned(c: *segments.Ctx, mark: usize, left_w: usize) !bool {
+    const o = c.out;
+    const t = rightEdge(o) orelse return false;
+    if (t <= left_w + 1) return false;
+    try multi.place(c, t - left_w - 1);
+    const out = o.w;
+    if (out.end == mark) return false;
+    const right_len = out.end - mark;
+    const right_w = draw.visibleWidth(out.buffer[mark..out.end]);
+    // `place` stayed inside the budget, so the gap is at least one column.
+    try out.splatByteAll(' ', t - left_w - right_w);
+    std.mem.rotate(u8, out.buffer[mark..out.end], right_len);
+    return true;
 }
 
 /// One comma-separated run of segments. `first` is cleared once anything has

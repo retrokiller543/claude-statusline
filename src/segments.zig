@@ -8,6 +8,7 @@ const json = @import("json.zig");
 const prim = @import("draw.zig");
 const git = @import("git.zig");
 const pr = @import("pr/segment.zig");
+const multi = @import("pr/multi.zig");
 
 const dig = json.dig;
 const asStr = json.asStr;
@@ -38,6 +39,7 @@ pub const Seg = enum {
     fast,
     style,
     pr,
+    prs,
 };
 
 pub const Ctx = struct {
@@ -54,6 +56,20 @@ pub const Ctx = struct {
     git: ??git.Head = null,
     /// Refresher children this render may still start, shared by `pr` and `prs`.
     spawns_left: u8 = 3,
+    /// Entries `prs` collected, drained by `multi.place` across lines.
+    prs_queue: ?[]multi.Entry = null,
+    prs_next: usize = 0,
+    prs_lines: u8 = 0,
+    /// Set by the layout while it renders a right group, so `prs` there can
+    /// size itself to what is left of the line.
+    prs_right: ?PrsRight = null,
+};
+
+pub const PrsRight = struct {
+    /// Write position where the right group began.
+    start: usize,
+    /// Columns the whole right group may take; null when there is no width.
+    room: ?usize,
 };
 
 /// `5h[▓▓ 19%  ]⏰54m →23%` — the arrow extrapolates the current burn rate out
@@ -200,6 +216,7 @@ pub fn draw(c: *Ctx, seg: Seg) !void {
             asStr(dig(c.root, &.{ "output_style", "name" })) orelse return,
         })),
         .pr => try pr.draw(c),
+        .prs => try multi.draw(c),
     }
 }
 

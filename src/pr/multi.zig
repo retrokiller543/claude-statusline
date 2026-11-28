@@ -7,6 +7,7 @@ const cache = @import("cache.zig");
 const segment = @import("segment.zig");
 const json = @import("../json.zig");
 const git = @import("../git.zig");
+const prim = @import("../draw.zig");
 const segments = @import("../segments.zig");
 
 const dig = json.dig;
@@ -159,6 +160,103 @@ pub fn collect(c: *segments.Ctx) []Entry {
     return entries(c.arena, cands, prs);
 }
 
+/// `[label ][branch ]#N` and the review/CI marks. The label is the repo's,
+/// bold when it is the current one; the branch is dim.
+pub fn writeEntry(o: prim.Out, e: Entry, with_label: bool) !void {
+    if (with_label) {
+        if (e.current_repo) try o.w.writeAll("\x1b[1m");
+        try prim.fg(o, o.p.dir, e.label);
+        if (e.current_repo) try o.w.writeAll("\x1b[22m");
+        try o.w.writeByte(' ');
+    }
+    if (e.branch) |b| {
+        try prim.fg(o, o.p.dim, b);
+        try o.w.writeByte(' ');
+    }
+    var buf: [24]u8 = undefined;
+    try prim.link(o, e.pr.url, o.p.blue, try std.fmt.bufPrint(&buf, "#{d}", .{e.pr.number}));
+    try segment.marks(o, e.pr);
+}
+
+const max_lines = 3;
+const group_gap = "  ";
+const pr_gap = " · ";
+
+/// Renders one entry into scratch space. Null when it does not fit there,
+/// which no real entry does; callers treat that as "too wide".
+fn trial(scratch: []u8, o: prim.Out, e: Entry, with_label: bool) ?[]const u8 {
+    var w = std.Io.Writer.fixed(scratch);
+    var t = o;
+    t.w = &w;
+    writeEntry(t, e, with_label) catch return null;
+    return w.buffered();
+}
+
+/// Writes one line's worth of the queue at the current position: entries are
+/// measured before they are placed, so none is ever cut. A line that takes
+/// nothing writes nothing and leaves the counters alone, so the next line can
+/// try again. `budget` null means "no width known": three PRs, then `+N`.
+pub fn place(c: *segments.Ctx, budget: ?usize) !void {
+    const q = c.prs_queue orelse return;
+    if (c.prs_next >= q.len or c.prs_lines >= max_lines) return;
+    const o = c.out;
+    const last_line = budget == null or c.prs_lines + 1 == max_lines;
+
+    var scratch: [2048]u8 = undefined;
+    var used: usize = 0;
+    var placed: usize = 0;
+    while (c.prs_next < q.len) {
+        if (budget == null and placed == max_lines) break;
+        const e = q[c.prs_next];
+        const new_group = placed == 0 or e.group != q[c.prs_next - 1].group;
+        const gap: []const u8 = if (placed == 0) "" else if (new_group) group_gap else pr_gap;
+        const text = trial(&scratch, o, e, new_group) orelse break;
+        const after = used + prim.visibleWidth(gap) + prim.visibleWidth(text);
+        if (budget) |b| {
+            // On the last line the `+N` has to fit behind the entry too.
+            const rest = q.len - c.prs_next - 1;
+            const more = if (last_line and rest > 0) overflowWidth(rest) else 0;
+            if (after + more > b) break;
+        }
+        if (gap.len > 0) try prim.fg(o, o.p.dim, gap);
+        try o.w.writeAll(text);
+        used = after;
+        placed += 1;
+        c.prs_next += 1;
+    }
+
+    const rest = q.len - c.prs_next;
+    if (last_line and rest > 0) {
+        var nb: [16]u8 = undefined;
+        const n = try std.fmt.bufPrint(&nb, "{s}+{d}", .{ if (placed > 0) " " else "", rest });
+        if (budget == null or used + n.len <= budget.?) {
+            try prim.fg(o, o.p.dim, n);
+            placed += 1; // the line carries something
+        }
+        c.prs_next = q.len;
+    }
+    if (placed > 0) c.prs_lines = if (budget == null) max_lines else c.prs_lines + 1;
+}
+
+fn overflowWidth(n: usize) usize {
+    var digits: usize = 1;
+    var v = n;
+    while (v >= 10) : (v /= 10) digits += 1;
+    return 1 + 1 + digits; // " +N"
+}
+
+/// The `prs` segment. In a right group it takes what is left of the line;
+/// anywhere else it is a single line of at most three PRs.
+pub fn draw(c: *segments.Ctx) !void {
+    if (c.prs_queue == null) c.prs_queue = collect(c);
+    var budget: ?usize = null;
+    if (c.prs_right) |r| if (r.room) |room| {
+        const used = prim.visibleWidth(c.out.w.buffer[r.start..c.out.w.end]);
+        budget = room -| used;
+    };
+    try place(c, budget);
+}
+
 const testing = std.testing;
 
 fn mkPr(n: u64) forge.Pr {
@@ -213,8 +311,10 @@ test "entries omits the branch of a lone PR and disambiguates names" {
 
 fn xdgEnviron(a: Allocator, xdg: []const u8) !std.process.Environ {
     const entry = try std.fmt.allocPrintSentinel(a, "XDG_CACHE_HOME={s}", .{xdg}, 0);
-    const block = try a.allocSentinel(?[*:0]const u8, 1, null);
+    const block = try a.allocSentinel(?[*:0]const u8, 2, null);
     block[0] = entry.ptr;
+    // A stale record must never spawn the test binary as a refresher.
+    block[1] = "STATUSLINE_PR_NO_REFRESH=1";
     return .{ .block = .{ .slice = block } };
 }
 
@@ -349,4 +449,136 @@ test "collect returns fresh cached PRs grouped by repo" {
     try testing.expectEqual(@as(u16, 1), got[2].group);
     try testing.expect(got[0].branch == null and got[1].branch != null);
     try testing.expectEqual(@as(u8, 3), c.spawns_left);
+}
+
+fn strip(a: Allocator, s: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == 0x1b and i + 1 < s.len and s[i + 1] == '[') {
+            i += 2;
+            while (i < s.len and (s[i] < 0x40 or s[i] > 0x7e)) i += 1;
+            i += 1;
+        } else if (s[i] == 0x1b and i + 1 < s.len and s[i + 1] == ']') {
+            i += 2;
+            while (i + 1 < s.len and !(s[i] == 0x1b and s[i + 1] == '\\')) i += 1;
+            i += 2;
+        } else {
+            try out.append(a, s[i]);
+            i += 1;
+        }
+    }
+    return out.items;
+}
+
+fn ent(label: []const u8, branch: ?[]const u8, n: u64, group: u16) Entry {
+    return .{ .label = label, .branch = branch, .pr = mkPr(n), .current_repo = false, .group = group };
+}
+
+/// Runs `place` once per budget against one queue and returns each line's text.
+fn placeLines(a: Allocator, c: *segments.Ctx, w: *std.Io.Writer, budgets: []const ?usize) ![]const []const u8 {
+    const lines = try a.alloc([]const u8, budgets.len);
+    for (budgets, lines) |b, *l| {
+        w.end = 0;
+        try place(c, b);
+        l.* = try strip(a, w.buffer[0..w.end]);
+    }
+    return lines;
+}
+
+fn placeCtx(a: Allocator, es: []const Entry, w: *std.Io.Writer, opt: *const @import("../options.zig").Opt) segments.Ctx {
+    var c = ctxFor(a, .null, undefined);
+    c.out = .{ .w = w, .p = @import("../theme.zig").themes[0][1], .opt = opt };
+    c.prs_queue = @constCast(es);
+    return c;
+}
+
+test "place fits a whole queue and joins groups and PRs" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const opt: @import("../options.zig").Opt = .{};
+    const es = [_]Entry{ ent("a", "x", 1, 0), ent("a", "y", 2, 0), ent("b", null, 3, 1) };
+    var c = placeCtx(ar.allocator(), &es, &w, &opt);
+    const got = try placeLines(ar.allocator(), &c, &w, &.{200});
+    try testing.expectEqualStrings("a x #1 review · y #2 review  b #3 review", got[0]);
+    try testing.expectEqual(@as(u8, 1), c.prs_lines);
+    try testing.expectEqual(@as(usize, 3), c.prs_next);
+}
+
+test "place splits a group and repeats the label on the next line" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const opt: @import("../options.zig").Opt = .{};
+    const es = [_]Entry{ ent("a", "x", 1, 0), ent("a", "y", 2, 0), ent("a", "z", 3, 0) };
+    var c = placeCtx(ar.allocator(), &es, &w, &opt);
+    const got = try placeLines(ar.allocator(), &c, &w, &.{ 27, 200 });
+    try testing.expectEqualStrings("a x #1 review · y #2 review", got[0]);
+    try testing.expectEqualStrings("a z #3 review", got[1]);
+}
+
+test "place puts +N on the third line" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const opt: @import("../options.zig").Opt = .{};
+    const es = [_]Entry{ ent("a", null, 1, 0), ent("b", null, 2, 1), ent("c", null, 3, 2), ent("d", null, 4, 3), ent("e", null, 5, 4) };
+    var c = placeCtx(ar.allocator(), &es, &w, &opt);
+    const got = try placeLines(ar.allocator(), &c, &w, &.{ 14, 14, 14, 14 });
+    try testing.expectEqualStrings("a #1 review", got[0]);
+    try testing.expectEqualStrings("b #2 review", got[1]);
+    try testing.expectEqualStrings("c #3 review +2", got[2]);
+    try testing.expectEqualStrings("", got[3]);
+    try testing.expectEqual(@as(u8, 3), c.prs_lines);
+    try testing.expectEqual(es.len, c.prs_next);
+}
+
+test "place without a budget shows three PRs then +N" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const opt: @import("../options.zig").Opt = .{};
+    const es = [_]Entry{ ent("a", null, 1, 0), ent("b", null, 2, 1), ent("c", null, 3, 2), ent("d", null, 4, 3), ent("e", null, 5, 4) };
+    var c = placeCtx(ar.allocator(), &es, &w, &opt);
+    const got = try placeLines(ar.allocator(), &c, &w, &.{null});
+    try testing.expectEqualStrings("a #1 review  b #2 review  c #3 review +2", got[0]);
+    try testing.expectEqual(es.len, c.prs_next);
+}
+
+test "place writes nothing when no entry fits" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const opt: @import("../options.zig").Opt = .{};
+    const es = [_]Entry{ent("a", null, 1, 0)};
+    var c = placeCtx(ar.allocator(), &es, &w, &opt);
+    const got = try placeLines(ar.allocator(), &c, &w, &.{ 5, 0 });
+    try testing.expectEqualStrings("", got[0]);
+    try testing.expectEqualStrings("", got[1]);
+    try testing.expectEqual(@as(u8, 0), c.prs_lines);
+    try testing.expectEqual(@as(usize, 0), c.prs_next);
+}
+
+test "writeEntry bolds the current repo and links the number" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const opt: @import("../options.zig").Opt = .{};
+    const o: prim.Out = .{ .w = &w, .p = @import("../theme.zig").themes[0][1], .opt = &opt };
+    var e = ent("infra", "m", 31, 0);
+    e.current_repo = true;
+    try writeEntry(o, e, true);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "\x1b[1m") != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "\x1b]8;;https://h/pull\x1b\\") != null);
+    w.end = 0;
+    try writeEntry(o, e, false);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "\x1b[1m") == null);
+    try testing.expectEqualStrings("m #31 review", try strip(ar.allocator(), w.buffered()));
 }

@@ -196,5 +196,55 @@ git -C "$TMP/repo" checkout -q --detach
 check "pr on a detached HEAD renders nothing" 0 \
   "$(pr_payload "$TMP/repo" "$stdin_pr" | plain --layout pr | wc -l | tr -d ' ')"
 
+# The prs segment: three tmp repos, four branches, every record seeded fresh.
+mkrepo() { # mkrepo <dir> <branch> <origin-name>
+  git init -q -b "$2" "$TMP/$1"
+  git -C "$TMP/$1" remote add origin "git@github.com:acme/$3.git"
+}
+seed() { # seed <repo-name> <branch> <number>
+  d="$TMP/cache/claude-statusline/pr/github.com/acme/$1"
+  mkdir -p "$d"
+  printf 'v1\nfetched_at %s\noutcome ok\nnumber %s\nurl https://github.com/acme/%s/pull/%s\nreview pending\nci success\n' \
+    "$now" "$3" "$1" "$3" > "$d/$2"
+}
+mkrepo infra master infra
+mkrepo infra2 dev infra
+mkrepo web feat web
+mkrepo tools main tools
+seed infra master 11
+seed infra dev 22
+seed web feat 33
+seed tools main 44
+prs_payload() {
+  printf '{ "cwd": "%s/infra", "workspace": { "current_dir": "%s/infra", "added_dirs": ["%s/infra2", "%s/web", "%s/tools"] } }\n' \
+    "$TMP" "$TMP" "$TMP" "$TMP" "$TMP"
+}
+# Longest visible line, in characters.
+widest() { while IFS= read -r l; do printf '%s' "$l" | chars; echo; done | sort -n | tail -1; }
+
+out="$(prs_payload | COLUMNS=120 bare --layout 'model,dir / dir > prs / dir')"
+check "prs at 120 columns keeps the layout's 3 lines" 3 "$(printf '%s\n' "$out" | wc -l | tr -d ' ')"
+check "prs at 120 columns puts every repo on line 2" "4 1" \
+  "$(printf '%s\n' "$out" | sed -n 2p | grep -o 'infra master #11\|dev #22\|web #33\|tools #44' | wc -l | tr -d ' ') \
+$(printf '%s\n' "$out" | sed -n 2p | grep -c 'web #33 review · ci ●  tools #44')"
+check "prs at 120 columns ends at COLUMNS-4" 116 "$(printf '%s\n' "$out" | sed -n 2p | tr -d '\n' | chars)"
+check "prs at 120 columns fits" 1 "$([ "$(printf '%s\n' "$out" | widest)" -le 116 ] && echo 1 || echo 0)"
+
+out="$(prs_payload | COLUMNS=60 bare --layout 'model,dir / dir > prs / dir')"
+check "prs at 60 columns spills to a fourth line" 4 "$(printf '%s\n' "$out" | wc -l | tr -d ' ')"
+check "prs at 60 columns continues on line 3's right side" "1 56" \
+  "$(printf '%s\n' "$out" | sed -n 3p | grep -c 'infra dev #22') $(printf '%s\n' "$out" | sed -n 3p | tr -d '\n' | chars)"
+check "prs at 60 columns appends a right-only line" "1 56" \
+  "$(printf '%s\n' "$out" | sed -n 4p | grep -c '^ *web #33 review · ci ●  tools #44') $(printf '%s\n' "$out" | sed -n 4p | tr -d '\n' | chars)"
+check "prs at 60 columns fits" 1 "$([ "$(printf '%s\n' "$out" | widest)" -le 56 ] && echo 1 || echo 0)"
+out="$(prs_payload | COLUMNS=30 bare --layout 'dir > prs')"
+check "prs at 30 columns fits and never exceeds 3 lines" "1 1" \
+  "$([ "$(printf '%s\n' "$out" | widest)" -le 26 ] && echo 1 || echo 0) $([ "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" -le 3 ] && echo 1 || echo 0)"
+check "prs without COLUMNS is one line with +N" "1 1" \
+  "$(prs_payload | env -u COLUMNS "$BIN" --layout 'dir > prs' | wc -l | tr -d ' ') \
+$(prs_payload | env -u COLUMNS "$BIN" --layout 'dir > prs' | grep -c '+1')"
+check "a layout without prs emits no extra lines" 3 \
+  "$(prs_payload | COLUMNS=60 bare --layout 'model,dir / dir > pr / dir' | wc -l | tr -d ' ')"
+
 [ "$fail" -eq 0 ] || { echo "smoke: FAILED" >&2; exit 1; }
 echo "smoke: all checks passed"
