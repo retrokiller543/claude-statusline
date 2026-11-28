@@ -100,10 +100,56 @@ pub fn originUrl(arena: Allocator, io: std.Io, start: []const u8) ?[]const u8 {
         if (!in_origin) continue;
         const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
         if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..eq], ws), "url")) continue;
-        const v = std.mem.trim(u8, line[eq + 1 ..], ws);
+        const v = decodeValue(arena, line[eq + 1 ..]) orelse return null;
         return if (v.len > 0) v else null;
     }
     return null;
+}
+
+/// A git-config value as git reads it: `"` toggles quoting, `\\`, `\"`, `\n`,
+/// `\t` and `\b` are escapes, and an unquoted `#` or `;` starts a comment.
+/// Whitespace is trimmed except inside quotes. Null on a malformed value
+/// (unterminated quote, unknown escape).
+fn decodeValue(arena: Allocator, raw: []const u8) ?[]const u8 {
+    const src = std.mem.trim(u8, raw, ws);
+    var out = std.ArrayList(u8).initCapacity(arena, src.len) catch return null;
+    var quoted = false;
+    // Length up to which output is protected from trailing-space trimming.
+    var keep: usize = 0;
+    var i: usize = 0;
+    while (i < src.len) : (i += 1) {
+        const c = src[i];
+        switch (c) {
+            '\\' => {
+                i += 1;
+                if (i >= src.len) return null;
+                out.appendAssumeCapacity(switch (src[i]) {
+                    'n' => '\n',
+                    't' => '\t',
+                    'b' => 0x08,
+                    '\\', '"' => src[i],
+                    else => return null,
+                });
+                keep = out.items.len;
+            },
+            '"' => {
+                quoted = !quoted;
+                keep = out.items.len;
+            },
+            '#', ';' => if (quoted) {
+                out.appendAssumeCapacity(c);
+                keep = out.items.len;
+            } else break,
+            else => {
+                out.appendAssumeCapacity(c);
+                if (quoted) keep = out.items.len;
+            },
+        }
+    }
+    if (quoted) return null;
+    var end = out.items.len;
+    while (end > keep and (out.items[end - 1] == ' ' or out.items[end - 1] == '\t')) end -= 1;
+    return out.items[0..end];
 }
 
 fn isOriginHeader(line: []const u8) bool {
@@ -229,4 +275,35 @@ test "originUrl reads a worktree's common config" {
     const abs = try std.fmt.allocPrint(a, "gitdir: {s}/main/.git/worktrees/wt\n", .{root});
     try d.writeFile(io, .{ .sub_path = "wt/.git", .data = abs });
     try testing.expectEqualStrings(url, originUrl(a, io, wt).?);
+}
+
+test "originUrl decodes quotes and comments" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    try d.createDirPath(io, "r/.git");
+    try d.writeFile(io, .{ .sub_path = "r/.git/HEAD", .data = "ref: refs/heads/m\n" });
+    const root = try d.realPathFileAlloc(io, "r", a);
+    const url = "https://github.com/acme/widgets.git";
+    const cases = [_]struct { raw: []const u8, want: ?[]const u8 }{
+        .{ .raw = "url = \"" ++ url ++ "\"", .want = url },
+        .{ .raw = "url = " ++ url ++ " # mirror", .want = url },
+        .{ .raw = "url = " ++ url ++ " ; mirror", .want = url },
+        .{ .raw = "url = \"" ++ url ++ "\"  # c", .want = url },
+        .{ .raw = "url = \"https://h/a#b\"", .want = "https://h/a#b" },
+        .{ .raw = "url = https://h/\\\"x", .want = "https://h/\"x" },
+        .{ .raw = "url = \"unterminated", .want = null },
+        .{ .raw = "url = # nothing", .want = null },
+    };
+    for (cases) |c| {
+        const cfg = try std.fmt.allocPrint(a, "[remote \"origin\"]\n\t{s}\n", .{c.raw});
+        try d.writeFile(io, .{ .sub_path = "r/.git/config", .data = cfg });
+        const got = originUrl(a, io, root);
+        if (c.want) |w| try testing.expectEqualStrings(w, got.?) else try testing.expect(got == null);
+    }
 }
