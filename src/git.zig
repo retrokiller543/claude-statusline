@@ -63,15 +63,20 @@ pub fn findGitDir(arena: Allocator, io: std.Io, start: []const u8) ?GitDir {
 }
 
 /// The main working tree's root: the parent of the common dir, when that is a
-/// `.git` directory. Null for bare repositories.
-pub fn mainRoot(gd: GitDir) ?[]const u8 {
-    if (!std.mem.eql(u8, std.fs.path.basename(gd.common_dir), ".git")) return null;
-    return std.fs.path.dirname(gd.common_dir);
+/// `.git` directory. Normalises first, since git writes `../..` into a linked
+/// worktree's `commondir`. Null for bare repositories and relative paths.
+pub fn mainRoot(arena: Allocator, gd: GitDir) ?[]const u8 {
+    const common = std.fs.path.resolve(arena, &.{gd.common_dir}) catch return null;
+    if (!std.fs.path.isAbsolute(common)) return null;
+    if (!std.mem.eql(u8, std.fs.path.basename(common), ".git")) return null;
+    return std.fs.path.dirname(common);
 }
 
 /// Absolute paths of the directories under `<root>/.claude/worktrees/`, sorted
-/// by name. Empty on any error. Entries are not opened.
+/// by name. Symlinked entries are skipped. Empty on any error, and for a
+/// relative `root`. Entries are not opened.
 pub fn claudeWorktrees(arena: Allocator, io: std.Io, root: []const u8) [][]const u8 {
+    if (!std.fs.path.isAbsolute(root)) return &.{};
     const dir_path = std.fs.path.join(arena, &.{ root, ".claude", "worktrees" }) catch return &.{};
     var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return &.{};
     defer dir.close(io);
@@ -338,9 +343,37 @@ test "originUrl decodes quotes and comments" {
 }
 
 test mainRoot {
-    try testing.expectEqualStrings("/r", mainRoot(.{ .git_dir = "/r/.git", .common_dir = "/r/.git" }).?);
-    try testing.expectEqualStrings("/r", mainRoot(.{ .git_dir = "/r/.git/worktrees/x", .common_dir = "/r/.git" }).?);
-    try testing.expect(mainRoot(.{ .git_dir = "/r/repo.git", .common_dir = "/r/repo.git" }) == null);
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try testing.expectEqualStrings("/r", mainRoot(a, .{ .git_dir = "/r/.git", .common_dir = "/r/.git" }).?);
+    try testing.expectEqualStrings("/r", mainRoot(a, .{ .git_dir = "/r/.git/worktrees/x", .common_dir = "/r/.git" }).?);
+    try testing.expectEqualStrings("/r", mainRoot(a, .{ .git_dir = "/r/.git/worktrees/x", .common_dir = "/r/.git/worktrees/x/../.." }).?);
+    try testing.expect(mainRoot(a, .{ .git_dir = "/r/repo.git", .common_dir = "/r/repo.git" }) == null);
+    try testing.expect(mainRoot(a, .{ .git_dir = ".git", .common_dir = ".git" }) == null);
+}
+
+test "mainRoot of a linked worktree with a ../.. commondir" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    try d.createDirPath(io, "r/.git/worktrees/w");
+    try d.createDirPath(io, "wt");
+    const root = try d.realPathFileAlloc(io, "r", a);
+    try d.writeFile(io, .{ .sub_path = "r/.git/HEAD", .data = "ref: refs/heads/m\n" });
+    try d.writeFile(io, .{ .sub_path = "r/.git/worktrees/w/HEAD", .data = "ref: refs/heads/w\n" });
+    try d.writeFile(io, .{ .sub_path = "r/.git/worktrees/w/commondir", .data = "../..\n" });
+    const gitfile = try std.fmt.allocPrint(a, "gitdir: {s}/.git/worktrees/w\n", .{root});
+    try d.writeFile(io, .{ .sub_path = "wt/.git", .data = gitfile });
+
+    const wt = try d.realPathFileAlloc(io, "wt", a);
+    const gd = findGitDir(a, io, wt).?;
+    try testing.expectEqualStrings(root, mainRoot(a, gd).?);
 }
 
 test claudeWorktrees {
@@ -365,4 +398,5 @@ test claudeWorktrees {
     try d.createDirPath(io, "empty");
     const none = claudeWorktrees(a, io, try d.realPathFileAlloc(io, "empty", a));
     try testing.expectEqual(@as(usize, 0), none.len);
+    try testing.expectEqual(@as(usize, 0), claudeWorktrees(a, io, "rel").len);
 }
