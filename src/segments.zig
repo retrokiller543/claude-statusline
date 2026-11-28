@@ -7,6 +7,7 @@ const options = @import("options.zig");
 const json = @import("json.zig");
 const prim = @import("draw.zig");
 const git = @import("git.zig");
+const pr = @import("pr/segment.zig");
 
 const dig = json.dig;
 const asStr = json.asStr;
@@ -36,6 +37,7 @@ pub const Seg = enum {
     think,
     fast,
     style,
+    pr,
 };
 
 pub const Ctx = struct {
@@ -49,7 +51,7 @@ pub const Ctx = struct {
     /// Outer null means "not looked up yet", inner null means "no repo here".
     /// Walking up to `.git` costs a read per level, and a layout is free to
     /// name `branch` more than once.
-    git: ??[]const u8 = null,
+    git: ??git.Head = null,
 };
 
 /// `5h[▓▓ 19%  ]⏰54m →23%` — the arrow extrapolates the current burn rate out
@@ -77,15 +79,22 @@ fn window(c: *Ctx, label: []const u8, key: []const u8, span: f64) !void {
     }
 }
 
-pub fn branchOf(c: *Ctx) ?[]const u8 {
+pub fn headOf(c: *Ctx) ?git.Head {
     if (c.git) |cached| return cached;
     const cwd = asStr(dig(c.root, &.{"cwd"})) orelse {
-        c.git = @as(?[]const u8, null);
+        c.git = @as(?git.Head, null);
         return null;
     };
-    const b = git.readBranch(c.arena, c.io, cwd);
-    c.git = b;
-    return b;
+    const h = git.readHead(c.arena, c.io, cwd);
+    c.git = h;
+    return h;
+}
+
+/// The branch name, or a short sha when HEAD is detached.
+pub fn branchOf(c: *Ctx) ?[]const u8 {
+    return switch (headOf(c) orelse return null) {
+        inline else => |s| s,
+    };
 }
 
 fn mode(c: *Ctx, label: []const u8, on: ?bool) !void {
@@ -188,6 +197,7 @@ pub fn draw(c: *Ctx, seg: Seg) !void {
         .style => try fg(c.out, c.out.p.blue, try std.fmt.bufPrint(&c.buf, "style:{s}", .{
             asStr(dig(c.root, &.{ "output_style", "name" })) orelse return,
         })),
+        .pr => try pr.draw(c),
     }
 }
 

@@ -65,11 +65,21 @@ pub fn findGitDir(arena: Allocator, io: std.Io, start: []const u8) ?GitDir {
 /// Branch name straight out of `.git/HEAD`. Forking `git symbolic-ref` costs
 /// more CPU than this entire program, for a string sitting in a file.
 pub fn readBranch(arena: Allocator, io: std.Io, start: []const u8) ?[]const u8 {
+    return switch (readHead(arena, io, start) orelse return null) {
+        inline else => |s| s,
+    };
+}
+
+/// What HEAD points at: a branch name, or a short sha when detached.
+pub const Head = union(enum) { branch: []const u8, detached: []const u8 };
+
+/// `readBranch` that also says whether HEAD is detached, for the same reads.
+pub fn readHead(arena: Allocator, io: std.Io, start: []const u8) ?Head {
     const loc = locate(arena, io, start) orelse return null;
     const t = std.mem.trim(u8, loc.head, ws);
     const prefix = "ref: refs/heads/";
-    if (std.mem.startsWith(u8, t, prefix)) return t[prefix.len..];
-    return if (t.len > 7) t[0..7] else t; // detached: short sha
+    if (std.mem.startsWith(u8, t, prefix)) return .{ .branch = t[prefix.len..] };
+    return .{ .detached = if (t.len > 7) t[0..7] else t };
 }
 
 /// The `url` of `[remote "origin"]` in the repository's shared config.
@@ -209,6 +219,11 @@ test "originUrl reads a worktree's common config" {
     try testing.expectEqualStrings(url, originUrl(a, io, main).?);
     try testing.expectEqualStrings("feat", readBranch(a, io, wt).?);
     try testing.expectEqualStrings("trunk", readBranch(a, io, main).?);
+    try testing.expectEqualStrings("feat", readHead(a, io, wt).?.branch);
+
+    try d.writeFile(io, .{ .sub_path = "main/.git/HEAD", .data = "0123456789abcdef0123456789abcdef01234567\n" });
+    try testing.expectEqualStrings("0123456", readHead(a, io, main).?.detached);
+    try testing.expectEqualStrings("0123456", readBranch(a, io, main).?);
 
     // Absolute gitdir works too.
     const abs = try std.fmt.allocPrint(a, "gitdir: {s}/main/.git/worktrees/wt\n", .{root});

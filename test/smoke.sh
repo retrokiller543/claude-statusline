@@ -11,6 +11,10 @@ BIN="${1:-./zig-out/bin/statusline}"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+# Payloads below point cwd at this checkout, whose origin is a real forge: a
+# `pr` segment must never spawn a refresher or touch the user's cache here.
+export STATUSLINE_PR_NO_REFRESH=1
+export XDG_CACHE_HOME="$TMP/cache"
 : > "$TMP/transcript.jsonl"
 
 now="$(date +%s)"
@@ -64,6 +68,8 @@ EOF
 }
 
 plain() { "$BIN" "$@" | perl -pe 's/\e\[[0-9;]*m//g'; }
+# Also strips OSC 8 hyperlinks.
+bare() { "$BIN" "$@" | perl -pe 's/\e\]8;;[^\e]*\e\\//g; s/\e\[[0-9;]*m//g'; }
 
 echo "smoke: $BIN"
 
@@ -120,6 +126,45 @@ check "empty right group adds nothing" "$(no_quota | plain --layout 'model')" \
 check "--right-margin 41 rejected" 1 "$(full | plain --right-margin 41 | grep -c 'out of range')"
 line="$(full | COLUMNS=120 plain --layout 'model > dir' --right-margin 4)"
 check "--right-margin shifts the group" 112 "$(printf '%s' "$line" | wc -m | tr -d ' ')"
+
+# The pr segment, against a throwaway repo and cache.
+git init -q -b feature/x "$TMP/repo"
+git -C "$TMP/repo" remote add origin git@github.com:acme/widgets.git
+git -C "$TMP/repo" -c user.name=smoke -c user.email=smoke@example.invalid \
+  -c commit.gpgsign=false -c core.hooksPath=/dev/null \
+  commit -q --allow-empty -m init
+pr_payload() { # pr_payload <cwd> [extra json members]
+  printf '{ "cwd": "%s"%s }\n' "$1" "${2:+, $2}"
+}
+record="$TMP/cache/claude-statusline/pr/github.com/acme/widgets/feature%2Fx"
+
+check "pr outside a repo renders nothing" 0 \
+  "$(pr_payload "$PWD/.." | plain --layout pr | wc -l | tr -d ' ')"
+
+mkdir -p "$(dirname "$record")"
+printf 'v1\nfetched_at %s\noutcome ok\nnumber 42\nurl https://github.com/acme/widgets/pull/42\nreview approved\nci success\n' \
+  "$now" > "$record"
+check "pr renders a cached record" 1 \
+  "$(pr_payload "$TMP/repo" | bare --layout pr | grep -c 'PR #42 ✓ approved · ci ●')"
+line="$(pr_payload "$TMP/repo" | COLUMNS=100 bare --layout 'dir > pr')"
+check "pr right-aligns despite its hyperlink" 96 "$(printf '%s' "$line" | wc -m | tr -d ' ')"
+
+stdin_pr='"pr": { "number": 7, "url": "https://github.com/acme/widgets/pull/7", "review_state": "pending" }'
+check "pr falls back to stdin on an empty cache" 1 \
+  "$(pr_payload "$TMP/repo" "$stdin_pr" | XDG_CACHE_HOME="$TMP/empty" bare --layout pr | grep -c 'PR #7 review')"
+
+# The one check that lets a refresher spawn: no token, and a forge override
+# pointing at a closed local port, so it can only fail locally.
+lockcache="$TMP/lockcache"
+rc="$(pr_payload "$TMP/repo" | env -u STATUSLINE_PR_NO_REFRESH -u GH_TOKEN -u GITHUB_TOKEN \
+  XDG_CACHE_HOME="$lockcache" "$BIN" --layout pr --forge github.com=github@http://127.0.0.1:9 >/dev/null; echo $?)"
+check "pr with refresh allowed exits 0" 0 "$rc"
+check "pr takes the refresh lock on an empty cache" 1 \
+  "$(test -f "$lockcache/claude-statusline/pr/github.com/acme/widgets/feature%2Fx.lock" && echo 1 || echo 0)"
+
+git -C "$TMP/repo" checkout -q --detach
+check "pr on a detached HEAD renders nothing" 0 \
+  "$(pr_payload "$TMP/repo" "$stdin_pr" | plain --layout pr | wc -l | tr -d ' ')"
 
 [ "$fail" -eq 0 ] || { echo "smoke: FAILED" >&2; exit 1; }
 echo "smoke: all checks passed"

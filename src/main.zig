@@ -3,7 +3,9 @@
 //! Everything printed here comes from the JSON that Claude Code pipes to
 //! stdin, plus exactly two syscalls: one `stat` for the prompt-cache clock and
 //! one `read` for the git branch. No daemon, no cache file, no background
-//! process, no allocation past a single arena that is never freed.
+//! process, no allocation past a single arena that is never freed. The `pr`
+//! segment is the one exception, and only when the layout names it: it reads
+//! a cache file and may spawn a detached refresher.
 //!
 //! Why native: the statusline runs once per second per open session, so its
 //! cost is process startup multiplied by session count. Startup is the whole
@@ -11,7 +13,8 @@
 //!
 //! Layout of `src/`: `theme` (palettes, bar shapes), `options` (flags),
 //! `json` (accessors), `draw` (primitives), `segments` (what can be shown),
-//! `layout` (lines and separators), `git` (branch lookup).
+//! `layout` (lines and separators), `git` (branch lookup), `pr/` (the PR
+//! segment, its cache and forges).
 
 const std = @import("std");
 const theme = @import("theme.zig");
@@ -47,6 +50,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const io = threaded.io();
 
     const argv = try init.args.toSlice(arena);
+    // The detached PR refresher the `pr` segment spawns. Not implemented yet.
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "--refresh-pr")) return;
     for (argv[1..]) |a| {
         if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
             var buf: [2048]u8 = undefined;
@@ -115,4 +120,5 @@ test {
     _ = @import("layout.zig");
     _ = @import("pr/forge.zig");
     _ = @import("pr/cache.zig");
+    _ = @import("pr/segment.zig");
 }
