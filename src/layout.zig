@@ -82,7 +82,7 @@ pub fn render(c: *segments.Ctx) !void {
     // Whatever is still queued goes on right-only lines below the layout.
     while (multi.pending(c) and c.prs_lines < 3) {
         const mark = out.end;
-        if (!try rightAligned(c, mark, 0)) break;
+        if (!try rightAligned(c, mark, 0, true)) break;
         try out.writeByte('\n');
     }
 }
@@ -98,17 +98,17 @@ fn continuation(c: *segments.Ctx, line_mark: usize) !void {
     const out = c.out.w;
     if (c.prs_queue == null) return;
     const left_w = draw.visibleWidth(out.buffer[line_mark..out.end]);
-    _ = try rightAligned(c, out.end, left_w);
+    _ = try rightAligned(c, out.end, left_w, false);
 }
 
 /// Places queued PRs at the end of the output and right-aligns them after
 /// `left_w` columns of what is already on the line. Writes nothing and
 /// returns false when none fits.
-fn rightAligned(c: *segments.Ctx, mark: usize, left_w: usize) !bool {
+fn rightAligned(c: *segments.Ctx, mark: usize, left_w: usize, closing: bool) !bool {
     const o = c.out;
     const t = rightEdge(o) orelse return false;
     if (t <= left_w + 1) return false;
-    try multi.place(c, t - left_w - 1);
+    if (closing) try multi.placeClosing(c, t - left_w - 1) else try multi.place(c, t - left_w - 1);
     const out = o.w;
     if (out.end == mark) return false;
     const right_len = out.end - mark;

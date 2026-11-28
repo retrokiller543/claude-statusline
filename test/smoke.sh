@@ -260,5 +260,14 @@ check "an unplaceable PR shows up in +N" "1 1" \
 check "the placeable PRs around it are still shown" 1 \
   "$(printf '%s\n' "$out" | grep -c 'tools #44')"
 
+# Hidden PR plus one exactly as wide as a right-only line: nothing may vanish.
+n38=$(printf 'h%.0s' $(seq 1 38))
+n37=$(printf 'k%.0s' $(seq 1 37))
+for n in "$n38" "$n37"; do mkrepo "$n" master "$n"; seed "$n" master 66; done
+out="$(printf '{ "cwd": "%s/infra", "workspace": { "current_dir": "%s/infra", "added_dirs": ["%s/%s", "%s/%s"] } }\n' \
+  "$TMP" "$TMP" "$TMP" "$n38" "$TMP" "$n37" | COLUMNS=60 bare --layout 'dir > prs')"
+check "hidden plus exactly-widest PR closes out with +N" "1 1" \
+  "$(printf '%s\n' "$out" | grep -c ' +2$') $([ "$(printf '%s\n' "$out" | widest)" -le 56 ] && echo 1 || echo 0)"
+
 [ "$fail" -eq 0 ] || { echo "smoke: FAILED" >&2; exit 1; }
 echo "smoke: all checks passed"

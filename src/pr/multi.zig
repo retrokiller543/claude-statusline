@@ -213,6 +213,17 @@ fn overwide(scratch: []u8, o: prim.Out, e: Entry, widest: ?usize) bool {
 /// An entry wider than `prs_widest` could never be placed, so it is skipped
 /// and counted in `+N`, which closes the last line that carries PRs.
 pub fn place(c: *segments.Ctx, budget: ?usize) !void {
+    return placeLine(c, budget, false);
+}
+
+/// `place` for a right-only line offering the widest budget there is: when the
+/// head entry does not fit, nothing else will, so the line closes with `+N`
+/// for everything left instead of writing nothing.
+pub fn placeClosing(c: *segments.Ctx, budget: usize) !void {
+    return placeLine(c, budget, true);
+}
+
+fn placeLine(c: *segments.Ctx, budget: ?usize, closing: bool) !void {
     const q = c.prs_queue orelse return;
     if (!pending(c) or c.prs_lines >= max_lines) return;
     const o = c.out;
@@ -252,7 +263,7 @@ pub fn place(c: *segments.Ctx, budget: ?usize) !void {
     }
 
     const rest = q.len - c.prs_next + c.prs_hidden;
-    if (rest > 0 and (last_line or c.prs_next >= q.len)) {
+    if (rest > 0 and (last_line or c.prs_next >= q.len or (closing and placed == 0))) {
         var nb: [16]u8 = undefined;
         const n = try std.fmt.bufPrint(&nb, "{s}+{d}", .{ if (placed > 0) " " else "", rest });
         if (budget == null or used + n.len <= budget.?) {
@@ -260,7 +271,7 @@ pub fn place(c: *segments.Ctx, budget: ?usize) !void {
             placed += 1; // the line carries something
             c.prs_next = q.len;
             c.prs_hidden = 0;
-        } else if (last_line) {
+        } else if (last_line or closing) {
             c.prs_next = q.len;
             c.prs_hidden = 0;
         }
@@ -596,6 +607,58 @@ test "place shows +N on the final line even before the third" {
     try testing.expectEqualStrings("a #1 review", got[0]);
     try testing.expectEqualStrings("b #2 review +1", got[1]);
     try testing.expectEqual(@as(u8, 2), c.prs_lines);
+}
+
+test "a hidden entry and an exactly-widest one close out with +N" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const opt: @import("../options.zig").Opt = .{};
+    const a = ar.allocator();
+    const letters = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+    const long = letters[0..50];
+    const exact = letters[0..44];
+    const es = [_]Entry{ ent("a", null, 11, 0), ent(long, null, 22, 1), ent(exact, null, 33, 2) };
+    var c = placeCtx(a, &es, &w, &opt);
+    c.prs_widest = 55;
+    try place(&c, 20);
+    try testing.expectEqualStrings("a #11 review", try strip(a, w.buffered()));
+    w.end = 0;
+    try placeClosing(&c, 55);
+    try testing.expectEqualStrings("+2", try strip(a, w.buffered()));
+    try testing.expect(!pending(&c));
+}
+
+test "place never loses a PR: shown plus +N equals the total at every width" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const opt: @import("../options.zig").Opt = .{};
+    const lens = [_]usize{ 3, 50, 20, 44, 8, 30, 12 };
+    var es: [lens.len]Entry = undefined;
+    const names = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+    for (lens, &es, 0..) |l, *e, i| e.* = ent(names[0..l], null, 10 + i, @intCast(i));
+    var width: usize = 20;
+    while (width <= 120) : (width += 1) {
+        var buf: [4096]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        var c = placeCtx(a, &es, &w, &opt);
+        c.prs_widest = width;
+        var shown: usize = 0;
+        var extra: usize = 0;
+        var line: usize = 0;
+        while (pending(&c) and c.prs_lines < 3 and line < 8) : (line += 1) {
+            w.end = 0;
+            const budget = if (line == 0) width -| 10 else width;
+            if (line == 0) try place(&c, budget) else try placeClosing(&c, budget);
+            const text = try strip(a, w.buffered());
+            try testing.expect(prim.visibleWidth(text) <= budget);
+            shown += std.mem.count(u8, text, "#");
+            if (std.mem.lastIndexOfScalar(u8, text, '+')) |at| extra += try std.fmt.parseInt(usize, text[at + 1 ..], 10);
+        }
+        if (c.prs_lines > 0) try testing.expectEqual(es.len, shown + extra);
+    }
 }
 
 test "place without a budget shows three PRs then +N" {
