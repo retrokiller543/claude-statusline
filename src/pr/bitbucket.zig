@@ -52,24 +52,70 @@ pub fn parsePulls(arena: Allocator, body: []const u8) !?forge.Pr {
     return .{ .number = p.id, .url = p.links.html.href, .review = review, .ci = .none };
 }
 
-pub fn parseStatuses(arena: Allocator, body: []const u8) !forge.Ci {
-    const R = struct { values: []const struct { state: []const u8 = "" } = &.{} };
+const max_status_pages = 5;
+
+pub const StatusPage = struct { ci: forge.Ci, next: ?[]const u8 };
+
+/// One page of statuses: its own verdict plus the `next` link, if any.
+pub fn parseStatusPage(arena: Allocator, body: []const u8) !StatusPage {
+    const R = struct {
+        values: []const struct { state: []const u8 = "" } = &.{},
+        next: ?[]const u8 = null,
+    };
     const r = try std.json.parseFromSliceLeaky(R, arena, body, .{ .ignore_unknown_fields = true });
-    if (r.values.len == 0) return .none;
-    var pending = false;
+    var ci: forge.Ci = .none;
     for (r.values) |v| {
-        if (std.mem.eql(u8, v.state, "FAILED") or std.mem.eql(u8, v.state, "STOPPED")) return .failure;
-        if (std.mem.eql(u8, v.state, "INPROGRESS")) pending = true;
+        if (std.mem.eql(u8, v.state, "FAILED") or std.mem.eql(u8, v.state, "STOPPED")) {
+            ci = .failure;
+            break;
+        }
+        ci = mergeCi(ci, if (std.mem.eql(u8, v.state, "INPROGRESS")) .pending else .success);
     }
-    return if (pending) .pending else .success;
+    return .{ .ci = ci, .next = r.next };
+}
+
+/// Failure beats pending beats success beats none.
+fn mergeCi(a: forge.Ci, b: forge.Ci) forge.Ci {
+    const rank = struct {
+        fn of(c: forge.Ci) u8 {
+            return switch (c) {
+                .none => 0,
+                .success => 1,
+                .pending => 2,
+                .failure => 3,
+            };
+        }
+    }.of;
+    return if (rank(b) > rank(a)) b else a;
+}
+
+pub fn parseStatuses(arena: Allocator, body: []const u8) !forge.Ci {
+    return (try parseStatusPage(arena, body)).ci;
+}
+
+/// A `next` link is only followed when it stays under the API base, so a
+/// hostile or garbled link cannot steer the request (or its token) elsewhere.
+fn followable(api_base: []const u8, next: []const u8) bool {
+    return std.mem.startsWith(u8, next, api_base) and next.len > api_base.len and next[api_base.len] == '/';
 }
 
 pub fn fetch(h: *http.Http, api_base: []const u8, repo: git.Repo, branch: []const u8) !forge.PrStatus {
     var pr = (try parsePulls(h.arena, try h.get(try pullsUrl(h.arena, api_base, repo, branch)))) orelse return .none;
-    const surl = try std.fmt.allocPrint(h.arena, "{s}/repositories/{s}/{s}/pullrequests/{d}/statuses", .{
+    var url: []const u8 = try std.fmt.allocPrint(h.arena, "{s}/repositories/{s}/{s}/pullrequests/{d}/statuses?pagelen=100", .{
         api_base, try pathSeg(h.arena, repo.owner), try pathSeg(h.arena, repo.name), pr.number,
     });
-    pr.ci = try parseStatuses(h.arena, try h.get(surl));
+    var ci: forge.Ci = .none;
+    var page: usize = 0;
+    while (true) : (page += 1) {
+        const sp = try parseStatusPage(h.arena, try h.get(url));
+        ci = mergeCi(ci, sp.ci);
+        if (ci == .failure) break; // nothing later can change the verdict
+        const next = sp.next orelse break;
+        // An incomplete read must not be reported as green.
+        if (page + 1 >= max_status_pages or !followable(api_base, next)) return error.IncompletePages;
+        url = next;
+    }
+    pr.ci = ci;
     return .{ .open = pr };
 }
 
@@ -111,4 +157,24 @@ test "parseStatuses" {
     try std.testing.expectEqual(forge.Ci.failure, try parseStatuses(a, "{\"values\":[{\"state\":\"STOPPED\"}]}"));
     try std.testing.expectEqual(forge.Ci.pending, try parseStatuses(a, "{\"values\":[{\"state\":\"SUCCESSFUL\"},{\"state\":\"INPROGRESS\"}]}"));
     try std.testing.expectEqual(forge.Ci.success, try parseStatuses(a, "{\"values\":[{\"state\":\"SUCCESSFUL\"}]}"));
+}
+
+test "status pages merge with failure precedence and expose next" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p1 = try parseStatusPage(a, "{\"values\":[{\"state\":\"SUCCESSFUL\"}],\"next\":\"https://api/2.0/x?page=2\"}");
+    try std.testing.expectEqual(forge.Ci.success, p1.ci);
+    try std.testing.expectEqualStrings("https://api/2.0/x?page=2", p1.next.?);
+    const p2 = try parseStatusPage(a, "{\"values\":[{\"state\":\"FAILED\"}]}");
+    try std.testing.expect(p2.next == null);
+    try std.testing.expectEqual(forge.Ci.failure, mergeCi(p1.ci, p2.ci));
+    try std.testing.expectEqual(forge.Ci.pending, mergeCi(.success, .pending));
+    try std.testing.expectEqual(forge.Ci.success, mergeCi(.none, .success));
+}
+
+test "followable keeps next links under the api base" {
+    try std.testing.expect(followable("https://api.bitbucket.org/2.0", "https://api.bitbucket.org/2.0/r?page=2"));
+    try std.testing.expect(!followable("https://api.bitbucket.org/2.0", "https://evil.example/2.0/r"));
+    try std.testing.expect(!followable("https://api.bitbucket.org/2.0", "https://api.bitbucket.org/2.0.evil/r"));
 }
