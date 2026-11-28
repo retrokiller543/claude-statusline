@@ -180,8 +180,12 @@ fn takeOver(arena: Allocator, io: std.Io, lock: []const u8, seen: []const u8, bo
         if (err == error.PathAlreadyExists) {
             var mbuf: [64]u8 = undefined;
             const m = cwd.readFile(io, marker, &mbuf) catch return false;
-            const at = std.fmt.parseInt(i64, std.mem.trim(u8, m, " \r\n"), 10) catch return false;
-            if (now - at > lock_stale) cwd.deleteFile(io, marker) catch {};
+            // An empty or garbled marker (killed mid-create) is as stale as an old one.
+            const stale = if (std.fmt.parseInt(i64, std.mem.trim(u8, m, " \r\n"), 10)) |at| now - at > lock_stale else |_| true;
+            if (stale) cwd.deleteFile(io, marker) catch {};
+        } else {
+            // A failed create (ENOSPC, ...) may have left an empty marker behind.
+            cwd.deleteFile(io, marker) catch {};
         }
         return false;
     }
@@ -446,4 +450,20 @@ test "stale takeover goes to one caller" {
     try testing.expect(!takeOver(a, io, lock, "200\n", "210\n", 210));
     try testing.expect(!takeOver(a, io, lock, "200\n", "300\n", 300));
     try testing.expect(takeOver(a, io, lock, "200\n", "301\n", 301));
+}
+
+test "an empty takeover marker is cleared as stale" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "x");
+    const root = try tmp.dir.realPathFileAlloc(io, "x", a);
+    const lock = try std.fmt.allocPrint(a, "{s}/rec.lock", .{root});
+    try tmp.dir.writeFile(io, .{ .sub_path = "x/rec.lock", .data = "100\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "x/rec.lock.take", .data = "" });
+    try testing.expect(!takeOver(a, io, lock, "100\n", "200\n", 200));
+    try testing.expect(takeOver(a, io, lock, "100\n", "201\n", 201));
 }
