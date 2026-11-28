@@ -123,4 +123,5 @@ test {
     _ = @import("pr/segment.zig");
     _ = @import("pr/http.zig");
     _ = @import("pr/github.zig");
+    _ = @import("pr/forgejo.zig");
 }
