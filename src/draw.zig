@@ -5,6 +5,7 @@
 const std = @import("std");
 const theme = @import("theme.zig");
 const options = @import("options.zig");
+const forge = @import("pr/forge.zig");
 
 /// Where output goes and how it looks.
 pub const Out = struct {
@@ -21,6 +22,7 @@ pub fn fg(o: Out, c: theme.Rgb, s: []const u8) !void {
 /// OSC 8 hyperlink around colored text. Terminals without support print the
 /// text alone.
 pub fn link(o: Out, url: []const u8, text_color: theme.Rgb, text: []const u8) !void {
+    if (!forge.safeUrl(url)) return fg(o, text_color, text);
     try o.w.print("\x1b]8;;{s}\x1b\\", .{url});
     try fg(o, text_color, text);
     try o.w.writeAll("\x1b]8;;\x1b\\");
@@ -208,4 +210,14 @@ test visibleWidth {
     try std.testing.expectEqual(@as(usize, 2), visibleWidth("⏰"));
     try std.testing.expectEqual(@as(usize, 3), visibleWidth("━─●"));
     try std.testing.expectEqual(@as(usize, 0), visibleWidth(""));
+}
+
+test "link prints only the text for an unsafe url" {
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    const o: Out = .{ .w = &aw.writer, .p = undefined, .opt = undefined };
+    try link(o, "https://h/\x1b]52;c;AAAA\x07", .{ .r = 1, .g = 2, .b = 3 }, "PR #1");
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "]8;;") == null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "]52") == null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "PR #1") != null);
 }

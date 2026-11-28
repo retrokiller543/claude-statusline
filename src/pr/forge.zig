@@ -31,6 +31,19 @@ fn trimSlash(s: []const u8) []const u8 {
     return std.mem.trimEnd(u8, s, "/");
 }
 
+/// Longest URL a record may carry; keeps a record well inside the read buffer.
+pub const max_url = 2048;
+
+/// A URL that is safe to print into an OSC 8 hyperlink: http(s) only, at most
+/// `max_url` bytes, and no control bytes (<= 0x20, 0x7f) or non-ASCII (>= 0x80),
+/// so it cannot end the sequence or inject another one.
+pub fn safeUrl(url: []const u8) bool {
+    if (url.len > max_url) return false;
+    if (!std.mem.startsWith(u8, url, "https://") and !std.mem.startsWith(u8, url, "http://")) return false;
+    for (url) |c| if (c <= 0x20 or c >= 0x7f) return false;
+    return true;
+}
+
 pub fn detect(host: []const u8, overrides: []const Override, tea_hosts: []const []const u8) Forge {
     // A tea-configured host is forgejo, and so is every unknown one, so
     // `tea_hosts` cannot change the answer; it stays for the documented API.
@@ -71,6 +84,24 @@ test "parseOverride" {
     try std.testing.expect(parseOverride("noequals") == null);
     try std.testing.expect(parseOverride("=github") == null);
     try std.testing.expect(parseOverride("h=github@") == null);
+}
+
+test safeUrl {
+    try std.testing.expect(safeUrl("https://github.com/acme/widgets/pull/42?x=1#y"));
+    try std.testing.expect(safeUrl("http://h/p"));
+    try std.testing.expect(!safeUrl("https://h/\x1b]52;c;AAAA\x07"));
+    try std.testing.expect(!safeUrl("https://h/\x1b"));
+    try std.testing.expect(!safeUrl("https://h/\x07"));
+    try std.testing.expect(!safeUrl("https://h/\x7f"));
+    try std.testing.expect(!safeUrl("https://h/a b"));
+    try std.testing.expect(!safeUrl("https://h/\xc3\xa9"));
+    try std.testing.expect(!safeUrl("javascript:alert(1)"));
+    try std.testing.expect(!safeUrl("u"));
+    try std.testing.expect(!safeUrl(""));
+    const pad: [max_url - 10]u8 = @splat('a');
+    const long = "https://h/" ++ pad;
+    try std.testing.expect(safeUrl(long));
+    try std.testing.expect(!safeUrl(long ++ "a"));
 }
 
 test "detect" {

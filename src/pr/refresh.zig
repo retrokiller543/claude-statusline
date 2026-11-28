@@ -56,6 +56,24 @@ fn fetchStatus(
     log: ?*std.Io.Writer,
     fetcher: ?Fetcher,
 ) !forge.PrStatus {
+    const s = try fetchRaw(arena, io, environ, repo, branch, overrides, log, fetcher);
+    switch (s) {
+        .open => |p| if (!forge.safeUrl(p.url)) return error.BadUrl,
+        .none => {},
+    }
+    return s;
+}
+
+fn fetchRaw(
+    arena: Allocator,
+    io: std.Io,
+    environ: std.process.Environ,
+    repo: git.Repo,
+    branch: []const u8,
+    overrides: []const forge.Override,
+    log: ?*std.Io.Writer,
+    fetcher: ?Fetcher,
+) !forge.PrStatus {
     const logins = auth.teaLogins(arena, io, environ);
     var tea_hosts: std.ArrayList([]const u8) = .empty;
     for (logins) |l| {
@@ -143,7 +161,15 @@ pub fn run(arena: Allocator, io: std.Io, environ: std.process.Environ, args: []c
     const prev = cache.read(arena, io, path);
     const now = std.Io.Timestamp.now(io, .real).toSeconds();
     const rec = fetchRecord(arena, io, environ, repo, args[3], overrides, now, prev, null, null);
-    cache.writeAtomic(arena, io, path, rec) catch {};
+    store(arena, io, path, rec);
+}
+
+/// An unstorable record would look missing and respawn a refresher on every
+/// render; an error record, which always stores, makes it back off instead.
+fn store(arena: Allocator, io: std.Io, path: []const u8, rec: cache.Record) void {
+    cache.writeAtomic(arena, io, path, rec) catch {
+        cache.writeAtomic(arena, io, path, .{ .fetched_at = rec.fetched_at, .outcome = .@"error", .last = null }) catch {};
+    };
 }
 
 /// `--pr-debug`: one fetch for `cwd`, explained on stdout. The cache is
@@ -356,4 +382,34 @@ test "explain strips userinfo from the api base" {
     try explain(a, io, testEnviron(&.{}), root, &ovs, &aw.writer, stubNone);
     try testing.expect(std.mem.indexOf(u8, aw.written(), "api:     https://h.example/api/v1\n") != null);
     try testing.expect(std.mem.indexOf(u8, aw.written(), "pw") == null);
+}
+
+fn stubBadUrl(_: *http.Http, _: []const u8, _: git.Repo, _: []const u8) anyerror!forge.PrStatus {
+    return .{ .open = .{ .number = 1, .url = "https://h/\x1b]52;c;AAAA\x07", .review = .pending, .ci = .none } };
+}
+
+test "fetchRecord turns an unsafe url into a cached error" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const r = testFetch(a, testEnviron(&.{"FORGEJO_TOKEN=t"}), t_repo, null, stubBadUrl);
+    try testing.expectEqual(cache.Outcome.@"error", r.outcome);
+    try testing.expect(r.last == null);
+}
+
+test "store falls back to an error record when the record is unstorable" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const path = try std.fs.path.join(a, &.{ root, "rec" });
+    const bad: forge.Pr = .{ .number = 1, .url = "https://h/\x1b", .review = .pending, .ci = .none };
+    store(a, io, path, .{ .fetched_at = 500, .outcome = .ok, .last = bad });
+    const got = cache.read(a, io, path).?;
+    try testing.expectEqual(cache.Outcome.@"error", got.outcome);
+    try testing.expectEqual(@as(i64, 500), got.fetched_at);
+    try testing.expect(got.last == null);
 }

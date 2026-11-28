@@ -20,6 +20,7 @@ pub fn stdinPr(root: std.json.Value) ?forge.Pr {
     const n = asNum(dig(p, &.{"number"})) orelse return null;
     if (!(n >= 1 and n <= 1e15) or @floor(n) != n) return null;
     const url = asStr(dig(p, &.{"url"})) orelse return null;
+    if (!forge.safeUrl(url)) return null;
     const state = asStr(dig(p, &.{"review_state"})) orelse "";
     return .{
         .number = @intFromFloat(n),
@@ -66,7 +67,7 @@ fn repoOf(c: *segments.Ctx) ?git.Repo {
         const owner = asStr(dig(r, &.{"owner"}));
         const name = asStr(dig(r, &.{"name"}));
         if (host != null and owner != null and name != null)
-            return .{ .host = host.?, .owner = owner.?, .name = name.? };
+            return .{ .host = std.ascii.allocLowerString(c.arena, host.?) catch return null, .owner = owner.?, .name = name.? };
     }
     const cwd = asStr(dig(c.root, &.{"cwd"})) orelse return null;
     const url = git.originUrl(c.arena, c.io, cwd) orelse return null;
@@ -189,4 +190,19 @@ test stdinPr {
         \\{"pr":{"number":3}}
     )) == null);
     try testing.expect(stdinPr(try parsePayload(a, "{}")) == null);
+}
+
+test "stdinPr drops an unsafe url" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try testing.expect(stdinPr(try parsePayload(a,
+        \\{"pr":{"number":1,"url":"https://h/\u001b]52;c;AAAA\u0007"}}
+    )) == null);
+    try testing.expect(stdinPr(try parsePayload(a,
+        \\{"pr":{"number":1,"url":"javascript:alert(1)"}}
+    )) == null);
+    try testing.expect(stdinPr(try parsePayload(a,
+        \\{"pr":{"number":1,"url":"https://h/pull/1"}}
+    )) != null);
 }

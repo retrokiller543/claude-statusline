@@ -73,7 +73,7 @@ pub fn parse(arena: Allocator, body: []const u8) ?Record {
         } else if (std.mem.eql(u8, key, "number")) {
             number = std.fmt.parseInt(u64, val, 10) catch return null;
         } else if (std.mem.eql(u8, key, "url")) {
-            if (val.len == 0) return null;
+            if (!forge.safeUrl(val)) return null;
             url = arena.dupe(u8, val) catch return null;
         } else if (std.mem.eql(u8, key, "review")) {
             review = std.meta.stringToEnum(forge.Review, val) orelse return null;
@@ -92,7 +92,7 @@ pub fn parse(arena: Allocator, body: []const u8) ?Record {
 
 pub fn format(w: *std.Io.Writer, rec: Record) !void {
     if (rec.last) |p| {
-        for (p.url) |c| if (c == '\n' or c == '\r' or c == ' ') return error.InvalidUrl;
+        if (!forge.safeUrl(p.url)) return error.InvalidUrl;
     }
     try w.print("v1\nfetched_at {d}\noutcome {s}\n", .{ rec.fetched_at, @tagName(rec.outcome) });
     if (rec.last) |p| {
@@ -208,6 +208,57 @@ test "records round-trip" {
     const err = try roundTrip(a, .{ .fetched_at = 7, .outcome = .@"error", .last = pr });
     try testing.expectEqual(Outcome.@"error", err.outcome);
     try testing.expectEqual(@as(u64, 42), err.last.?.number);
+}
+
+test "records of every shape round-trip through the read buffer" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const path = try std.fs.path.join(a, &.{ root, "rec" });
+
+    const pad: [forge.max_url - 10]u8 = @splat('a');
+    const max_url = "https://h/" ++ pad;
+    const small: forge.Pr = .{ .number = 3, .url = "https://h/3", .review = .approved, .ci = .failure };
+    const big: forge.Pr = .{ .number = std.math.maxInt(u64), .url = max_url, .review = .changes_requested, .ci = .pending };
+    const recs = [_]Record{
+        .{ .fetched_at = std.math.maxInt(i64), .outcome = .ok, .last = big },
+        .{ .fetched_at = 1, .outcome = .ok, .last = small },
+        .{ .fetched_at = 2, .outcome = .none, .last = null },
+        .{ .fetched_at = 3, .outcome = .@"error", .last = null },
+        .{ .fetched_at = 4, .outcome = .@"error", .last = small },
+        .{ .fetched_at = 5, .outcome = .@"error", .last = big },
+    };
+    for (recs) |rec| {
+        try writeAtomic(a, io, path, rec);
+        const got = read(a, io, path).?;
+        try testing.expectEqual(rec.fetched_at, got.fetched_at);
+        try testing.expectEqual(rec.outcome, got.outcome);
+        try testing.expectEqual(rec.last == null, got.last == null);
+        if (rec.last) |p| {
+            try testing.expectEqualStrings(p.url, got.last.?.url);
+            try testing.expectEqual(p.number, got.last.?.number);
+        }
+    }
+}
+
+test "parse and format reject unsafe urls" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const over: [forge.max_url]u8 = @splat('a');
+    const bad = [_][]const u8{ "https://h/\x1b]52;c;x\x07", "https://h/\x07", "https://h/\x7f", "https://h/a\tb", "javascript:alert(1)", "https://h/" ++ over };
+    for (bad) |url| {
+        const body = try std.fmt.allocPrint(a, "v1\nfetched_at 1\noutcome ok\nnumber 4\nurl {s}\nreview approved\nci none\n", .{url});
+        try testing.expect(parse(a, body) == null);
+        var buf: [4096]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        const pr: forge.Pr = .{ .number = 1, .url = url, .review = .pending, .ci = .none };
+        try testing.expectError(error.InvalidUrl, format(&w, .{ .fetched_at = 1, .outcome = .ok, .last = pr }));
+    }
 }
 
 test "parse rejects malformed records and ignores unknown keys" {
