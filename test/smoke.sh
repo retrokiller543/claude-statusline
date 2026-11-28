@@ -169,6 +169,17 @@ stdin_pr='"pr": { "number": 7, "url": "https://github.com/acme/widgets/pull/7", 
 check "pr falls back to stdin on an empty cache" 1 \
   "$(pr_payload "$TMP/repo" "$stdin_pr" | XDG_CACHE_HOME="$TMP/empty" bare --layout pr | grep -c 'PR #7 review')"
 
+# A stdin workspace.repo naming another repo must not redirect the lookup: the
+# directory's own origin decides which record is read.
+other="$TMP/cache/claude-statusline/pr/github.com/other/thing"
+mkdir -p "$other"
+printf 'v1\nfetched_at %s\noutcome ok\nnumber 99\nurl https://github.com/other/thing/pull/99\nreview approved\nci success\n' \
+  "$now" > "$other/feature%2Fx"
+ws_other='"workspace": { "repo": { "host": "github.com", "owner": "other", "name": "thing" } }'
+out="$(pr_payload "$TMP/repo" "$ws_other" | bare --layout pr)"
+check "pr trusts the origin over stdin workspace.repo" "1 0" \
+  "$(printf '%s' "$out" | grep -c 'PR #42 ') $(printf '%s' "$out" | grep -c 'PR #99 ')"
+
 # The one check that lets a refresher spawn: no token, and a forge override
 # pointing at a closed local port, so it can only fail locally.
 lockcache="$TMP/lockcache"

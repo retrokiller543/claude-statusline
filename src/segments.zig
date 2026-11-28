@@ -52,6 +52,8 @@ pub const Ctx = struct {
     /// Walking up to `.git` costs a read per level, and a layout is free to
     /// name `branch` more than once.
     git: ??git.Head = null,
+    /// Refresher children this render may still start, shared by `pr` and `prs`.
+    spawns_left: u8 = 3,
 };
 
 /// `5h[▓▓ 19%  ]⏰54m →23%` — the arrow extrapolates the current burn rate out

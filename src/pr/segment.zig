@@ -58,45 +58,38 @@ pub fn formatPr(o: prim.Out, p: forge.Pr) !void {
     try prim.fg(o, dot, "●");
 }
 
-/// Prefers the repo Claude Code hands over; reading the git config is the
-/// fallback, since it costs a few more reads.
-fn repoOf(c: *segments.Ctx) ?git.Repo {
-    const ws = dig(c.root, &.{ "workspace", "repo" });
-    if (ws) |r| {
-        const host = asStr(dig(r, &.{"host"}));
-        const owner = asStr(dig(r, &.{"owner"}));
-        const name = asStr(dig(r, &.{"name"}));
-        if (host != null and owner != null and name != null)
-            return .{ .host = std.ascii.allocLowerString(c.arena, host.?) catch return null, .owner = owner.?, .name = name.? };
-    }
-    const cwd = asStr(dig(c.root, &.{"cwd"})) orelse return null;
-    const url = git.originUrl(c.arena, c.io, cwd) orelse return null;
+/// A directory's repo is whatever its own origin says; Claude Code's
+/// `workspace.repo` describes only one directory, so it is not trusted here.
+pub fn repoAt(c: *segments.Ctx, dir: []const u8) ?git.Repo {
+    const url = git.originUrl(c.arena, c.io, dir) orelse return null;
     return git.parseRemote(c.arena, url);
 }
 
+/// The one path to a PR: read the cache and, when it is stale, start a
+/// refresher while the render's spawn budget lasts.
+pub fn lookup(c: *segments.Ctx, repo: git.Repo, branch: []const u8, from_stdin: ?forge.Pr) ?forge.Pr {
+    const dir = cache.cacheDir(c.arena, c.environ) orelse return from_stdin;
+    const path = cache.recordPath(c.arena, dir, repo, branch) catch return from_stdin;
+    const rec = cache.read(c.arena, c.io, path);
+
+    const stale = if (rec) |r| cache.isStale(r, c.now) else true;
+    if (stale and c.spawns_left > 0 and c.environ.getPosix("STATUSLINE_PR_NO_REFRESH") == null and
+        cache.tryLock(c.arena, c.io, path, c.now))
+    {
+        c.spawns_left -= 1;
+        spawnRefresher(c, repo, branch, path);
+    }
+    return merge(rec, from_stdin);
+}
+
 pub fn draw(c: *segments.Ctx) !void {
-    const repo = repoOf(c) orelse return;
+    const cwd = asStr(dig(c.root, &.{"cwd"})) orelse return;
+    const repo = repoAt(c, cwd) orelse return;
     const branch = switch (segments.headOf(c) orelse return) {
         .branch => |b| b,
         .detached => return,
     };
-    const from_stdin = stdinPr(c.root);
-
-    const dir = cache.cacheDir(c.arena, c.environ) orelse {
-        if (from_stdin) |p| try formatPr(c.out, p);
-        return;
-    };
-    const path = cache.recordPath(c.arena, dir, repo, branch) catch return;
-    const rec = cache.read(c.arena, c.io, path);
-
-    const stale = if (rec) |r| cache.isStale(r, c.now) else true;
-    if (stale and c.environ.getPosix("STATUSLINE_PR_NO_REFRESH") == null and
-        cache.tryLock(c.arena, c.io, path, c.now))
-    {
-        spawnRefresher(c, repo, branch, path);
-    }
-
-    if (merge(rec, from_stdin)) |p| try formatPr(c.out, p);
+    if (lookup(c, repo, branch, stdinPr(c.root))) |p| try formatPr(c.out, p);
 }
 
 /// Fire and forget: the child gets its own process group so a ^C aimed at
@@ -205,4 +198,60 @@ test "stdinPr drops an unsafe url" {
     try testing.expect(stdinPr(try parsePayload(a,
         \\{"pr":{"number":1,"url":"https://h/pull/1"}}
     )) != null);
+}
+
+fn xdgEnviron(a: std.mem.Allocator, xdg: []const u8) !std.process.Environ {
+    const entry = try std.fmt.allocPrintSentinel(a, "XDG_CACHE_HOME={s}", .{xdg}, 0);
+    const block = try a.allocSentinel(?[*:0]const u8, 1, null);
+    block[0] = entry.ptr;
+    return .{ .block = .{ .slice = block } };
+}
+
+const test_repo: git.Repo = .{ .host = "github.com", .owner = "acme", .name = "widgets" };
+
+test "lookup returns a fresh cached record and spawns nothing" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const environ = try xdgEnviron(a, root);
+    const path = try cache.recordPath(a, cache.cacheDir(a, environ).?, test_repo, "main");
+    try cache.writeAtomic(a, io, path, .{ .fetched_at = 1000, .outcome = .ok, .last = mkPr(42) });
+
+    var c: segments.Ctx = .{ .root = .null, .now = 1001, .io = io, .arena = a, .out = undefined, .environ = environ };
+    const got = lookup(&c, test_repo, "main", mkPr(7)).?;
+    try testing.expectEqual(@as(u64, 42), got.number);
+    try testing.expectEqual(@as(u8, 3), c.spawns_left);
+}
+
+test "lookup with no spawns left takes no lock on a stale record" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const environ = try xdgEnviron(a, root);
+    const path = try cache.recordPath(a, cache.cacheDir(a, environ).?, test_repo, "main");
+    try cache.writeAtomic(a, io, path, .{ .fetched_at = 0, .outcome = .ok, .last = mkPr(42) });
+
+    var c: segments.Ctx = .{ .root = .null, .now = 1_000_000, .io = io, .arena = a, .out = undefined, .environ = environ, .spawns_left = 0 };
+    const got = lookup(&c, test_repo, "main", null).?;
+    try testing.expectEqual(@as(u64, 42), got.number);
+    const lock = try std.fmt.allocPrint(a, "{s}.lock", .{path});
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, lock, .{}));
+}
+
+test "lookup without a cache dir falls back to stdin" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const empty: std.process.Environ = .{ .block = .{ .slice = &.{} } };
+    var c: segments.Ctx = .{ .root = .null, .now = 1, .io = testing.io, .arena = a, .out = undefined, .environ = empty };
+    try testing.expectEqual(@as(u64, 7), lookup(&c, test_repo, "main", mkPr(7)).?.number);
+    try testing.expect(lookup(&c, test_repo, "main", null) == null);
 }
