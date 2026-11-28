@@ -4,7 +4,10 @@
 #
 #   sh test/smoke.sh [path-to-binary]
 set -eu
-export LC_ALL=C.UTF-8
+# Byte semantics everywhere. `C.UTF-8` does not exist on macOS, where `wc -m`
+# would then silently count bytes, so characters are counted by `chars` below
+# without depending on any locale.
+export LC_ALL=C
 
 BIN="${1:-./zig-out/bin/statusline}"
 [ -x "$BIN" ] || { echo "smoke: no binary at $BIN" >&2; exit 1; }
@@ -19,6 +22,9 @@ export XDG_CACHE_HOME="$TMP/cache"
 
 now="$(date +%s)"
 fail=0
+
+# Characters in stdin: bytes minus UTF-8 continuation bytes (0x80-0xBF).
+chars() { LC_ALL=C tr -d '\200-\277' | wc -c | tr -d ' '; }
 
 check() { # check <name> <expected> <actual>
   if [ "$2" = "$3" ]; then
@@ -116,7 +122,7 @@ check "--bar-width 99 rejected" 1 "$(full | plain --bar-width 99 | grep -c 'out 
 # Right-aligned group.
 # right group ends exactly at COLUMNS-4
 line="$(full | COLUMNS=120 plain --layout 'model > dir')"
-check "right group is right-aligned" 116 "$(printf '%s' "$line" | wc -m | tr -d ' ')"
+check "right group is right-aligned" 116 "$(printf '%s' "$line" | chars)"
 check "no COLUMNS falls back to a separator" 1 \
   "$(full | env -u COLUMNS "$BIN" --layout 'model > dir' | perl -pe 's/\e\[[0-9;]*m//g' | grep -c 'Opus 5 | ')"
 check "right-only line still renders" 1 "$(no_quota | COLUMNS=80 plain --layout '5h > model' --theme light | grep -c 'Opus 5')"
@@ -125,7 +131,7 @@ check "empty right group adds nothing" "$(no_quota | plain --layout 'model')" \
   "$(no_quota | COLUMNS=80 plain --layout 'model > api')"
 check "--right-margin 41 rejected" 1 "$(full | plain --right-margin 41 | grep -c 'out of range')"
 line="$(full | COLUMNS=120 plain --layout 'model > dir' --right-margin 4)"
-check "--right-margin shifts the group" 112 "$(printf '%s' "$line" | wc -m | tr -d ' ')"
+check "--right-margin shifts the group" 112 "$(printf '%s' "$line" | chars)"
 
 # The pr segment, against a throwaway repo and cache.
 git init -q -b feature/x "$TMP/repo"
@@ -150,7 +156,7 @@ printf 'v1\nfetched_at %s\noutcome ok\nnumber 42\nurl https://github.com/acme/wi
 check "pr renders a cached record" 1 \
   "$(pr_payload "$TMP/repo" | bare --layout pr | grep -c 'PR #42 ✓ approved · ci ●')"
 line="$(pr_payload "$TMP/repo" | COLUMNS=100 bare --layout 'dir > pr')"
-check "pr right-aligns despite its hyperlink" 96 "$(printf '%s' "$line" | wc -m | tr -d ' ')"
+check "pr right-aligns despite its hyperlink" 96 "$(printf '%s' "$line" | chars)"
 
 stdin_pr='"pr": { "number": 7, "url": "https://github.com/acme/widgets/pull/7", "review_state": "pending" }'
 check "pr falls back to stdin on an empty cache" 1 \
