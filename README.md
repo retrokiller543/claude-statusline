@@ -10,7 +10,7 @@ lines, and exits in a couple of milliseconds.
 ⚙ effort:high · think:on · fast:off · style:default
 ```
 
-Twelve themes, three bar shapes, eighteen segments you can arrange however
+Twelve themes, three bar shapes, nineteen segments you can arrange however
 you like. `zig build && cp zig-out/bin/statusline ~/.claude/`.
 
 ## Why startup is the whole cost
@@ -51,7 +51,7 @@ Two things that look free and are not:
 
 ## Segments
 
-Eighteen, each of which renders nothing at all when its data is absent — a
+Nineteen, each of which renders nothing at all when its data is absent — a
 missing field drops one segment, never the whole line.
 
 | | | | |
@@ -63,6 +63,7 @@ missing field drops one segment, never the whole line.
 | `ver` | Claude Code version | `dir` | current directory |
 | `branch` | git branch, or `(no git)` | `diff` | lines added / removed |
 | `effort` `think` `fast` `style` | session modes | `pr` | PR status, opt-in, see [PR status](#pr-status) |
+| `prs` | PRs across several repos, opt-in, see [Several repos](#several-repos) | | |
 
 `ctxbar` exists for accounts with no rate limits at all — relays, Bedrock,
 Vertex — where `5h` and `7d` render nothing and the line wants an anchor:
@@ -149,6 +150,47 @@ add a `--forge` override for anything else.
 If the segment is empty, run `statusline --pr-debug` inside the repository
 first. It prints the repo, branch, forge, API base, token *source* (never the
 value) and the outcome. It makes a real request, and accepts only `--forge`.
+
+### Several repos
+
+`pr` follows the current directory only. Its repo always comes from that
+directory's own git `origin`, not from the `workspace.repo` Claude Code sends.
+`prs` shows the PRs of every repo in the session. It is opt-in and not in the
+default layout.
+
+It looks at the current directory, the directory the session started in when
+you are in a worktree (`worktree.original_cwd`), every `/add-dir` directory, and
+the Claude-made worktrees under `<repo>/.claude/worktrees/`. There is one entry
+per (repo, branch), and only branches with an open PR appear.
+
+Entries are grouped by repo, the current repo first and in bold. The label is
+the repo name, or `owner/name` when two shown repos share a name. The branch is
+shown only when a repo has more than one PR. PRs in a group are joined with
+` · `, groups with two spaces. When a group continues on the next line, its
+label is repeated.
+
+`prs` starts on its own line, in the right group if it has one. When the PRs do
+not fit, it continues on the right side of the following lines that have no `>`,
+then on new right-only lines appended after the last one, at most 3 lines in
+all. `+N` counts the PRs not shown, including any entry too wide for every line.
+Without `COLUMNS` it uses one line: 3 PRs, then `+N`.
+
+Put `prs` last in its right group, because it takes the room that remains. In a
+left group it renders on one line. It shares the budget of 3 refreshes per
+render with `pr`.
+
+```sh
+statusline --layout '5h,7d,model,ctx,cache,cost / dir,branch,diff,dur > prs / effort,think,fast,style'
+```
+
+At `COLUMNS=60` with `--layout 'model,dir / dir > prs / dir'`:
+
+```
+infra
+⤷ infra                   infra master #11 review · ci ●
+⚙ infra                      infra dev #22 review · ci ●
+          web #33 review · ci ●  tools #44 review · ci ●
+```
 
 ## Themes
 
