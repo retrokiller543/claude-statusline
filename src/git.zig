@@ -110,7 +110,17 @@ pub const Head = union(enum) { branch: []const u8, detached: []const u8 };
 /// `readBranch` that also says whether HEAD is detached, for the same reads.
 pub fn readHead(arena: Allocator, io: std.Io, start: []const u8) ?Head {
     const loc = locate(arena, io, start) orelse return null;
-    const t = std.mem.trim(u8, loc.head, ws);
+    return parseHead(loc.head);
+}
+
+/// HEAD of an already-located git dir.
+pub fn headOf(arena: Allocator, io: std.Io, gd: GitDir) ?Head {
+    const path = std.fs.path.join(arena, &.{ gd.git_dir, "HEAD" }) catch return null;
+    return parseHead(readSmall(arena, io, path) orelse return null);
+}
+
+fn parseHead(body: []const u8) Head {
+    const t = std.mem.trim(u8, body, ws);
     const prefix = "ref: refs/heads/";
     if (std.mem.startsWith(u8, t, prefix)) return .{ .branch = t[prefix.len..] };
     return .{ .detached = if (t.len > 7) t[0..7] else t };
@@ -118,7 +128,11 @@ pub fn readHead(arena: Allocator, io: std.Io, start: []const u8) ?Head {
 
 /// The `url` of `[remote "origin"]` in the repository's shared config.
 pub fn originUrl(arena: Allocator, io: std.Io, start: []const u8) ?[]const u8 {
-    const gd = findGitDir(arena, io, start) orelse return null;
+    return originOf(arena, io, findGitDir(arena, io, start) orelse return null);
+}
+
+/// `originUrl` for an already-located git dir.
+pub fn originOf(arena: Allocator, io: std.Io, gd: GitDir) ?[]const u8 {
     const cfg_path = std.fs.path.join(arena, &.{ gd.common_dir, "config" }) catch return null;
     const cfg = readSmall(arena, io, cfg_path) orelse return null;
 
