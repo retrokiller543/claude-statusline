@@ -92,7 +92,6 @@ pub fn pathSeg(arena: Allocator, s: []const u8) ![]const u8 {
 }
 
 const max_pages = 5;
-const page_limit = 50;
 
 /// Every page of reviews, then the verdict: the latest review per reviewer
 /// can sit on any page. Running out of pages is an error, not a verdict.
@@ -100,12 +99,10 @@ fn fetchReviews(h: *http.Http, base: []const u8) !forge.Review {
     var all: std.ArrayList(ReviewObj) = .empty;
     var page: usize = 1;
     while (page <= max_pages) : (page += 1) {
-        const url = try std.fmt.allocPrint(h.arena, "{s}?limit={d}&page={d}", .{ base, page_limit, page });
+        const url = try std.fmt.allocPrint(h.arena, "{s}?limit=50&page={d}", .{ base, page });
         const revs = try parseReviewPage(h.arena, try h.get(url));
+        if (revs.len == 0) return reviewVerdict(all.items);
         try all.appendSlice(h.arena, revs);
-        // A short page is the last one (a server capping below the limit
-        // would show up as a short first page; Gitea's default cap is 50).
-        if (revs.len < page_limit) return reviewVerdict(all.items);
     }
     return error.IncompletePages;
 }
