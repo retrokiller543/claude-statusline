@@ -3,28 +3,211 @@
 
 const std = @import("std");
 
-/// Branch name straight out of `.git/HEAD`. Forking `git symbolic-ref` costs
-/// more CPU than this entire program, for a string sitting in a file.
-pub fn readBranch(arena: std.mem.Allocator, io: std.Io, start: []const u8) ?[]const u8 {
+const Allocator = std.mem.Allocator;
+const ws = " \n\r\t";
+
+pub const Repo = struct { host: []const u8, owner: []const u8, name: []const u8 };
+
+pub const GitDir = struct {
+    /// Where HEAD lives: the worktree's own directory for a linked worktree.
+    git_dir: []const u8,
+    /// Where config and refs live: the main repository's `.git`.
+    common_dir: []const u8,
+};
+
+fn readSmall(arena: Allocator, io: std.Io, path: []const u8) ?[]const u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(65536)) catch null;
+}
+
+/// `rel` is relative to `base`, unless it is already absolute.
+fn resolveFrom(arena: Allocator, base: []const u8, rel: []const u8) ?[]const u8 {
+    if (std.fs.path.isAbsolute(rel)) return rel;
+    return std.fs.path.join(arena, &.{ base, rel }) catch null;
+}
+
+/// Walk up from `start` to the nearest directory with a usable `.git`
+/// (directory, or a worktree/submodule file saying `gitdir: <path>`), then
+/// follow `commondir` if the worktree has one.
+pub fn findGitDir(arena: Allocator, io: std.Io, start: []const u8) ?GitDir {
     var p = start;
     while (true) {
         var git_dir: []const u8 = std.fs.path.join(arena, &.{ p, ".git" }) catch return null;
 
         // In a worktree or submodule, .git is a file: "gitdir: /real/path".
-        if (std.Io.Dir.cwd().readFileAlloc(io, git_dir, arena, .limited(4096))) |body| {
+        if (readSmall(arena, io, git_dir)) |body| {
             if (std.mem.indexOfScalar(u8, body, ':')) |i| {
-                git_dir = std.mem.trim(u8, body[i + 1 ..], " \n\r\t");
+                const target = std.mem.trim(u8, body[i + 1 ..], ws);
+                git_dir = resolveFrom(arena, p, target) orelse return null;
             }
-        } else |_| {}
+        }
 
         const head_path = std.fs.path.join(arena, &.{ git_dir, "HEAD" }) catch return null;
-        if (std.Io.Dir.cwd().readFileAlloc(io, head_path, arena, .limited(4096))) |head| {
-            const t = std.mem.trim(u8, head, " \n\r\t");
-            const prefix = "ref: refs/heads/";
-            if (std.mem.startsWith(u8, t, prefix)) return t[prefix.len..];
-            return if (t.len > 7) t[0..7] else t; // detached: short sha
+        if (std.Io.Dir.cwd().access(io, head_path, .{})) {
+            var common = git_dir;
+            const cd_path = std.fs.path.join(arena, &.{ git_dir, "commondir" }) catch return null;
+            if (readSmall(arena, io, cd_path)) |body| {
+                const rel = std.mem.trim(u8, body, ws);
+                if (rel.len > 0) common = resolveFrom(arena, git_dir, rel) orelse return null;
+            }
+            return .{ .git_dir = git_dir, .common_dir = common };
         } else |_| {}
 
         p = std.fs.path.dirname(p) orelse return null;
     }
+}
+
+/// Branch name straight out of `.git/HEAD`. Forking `git symbolic-ref` costs
+/// more CPU than this entire program, for a string sitting in a file.
+pub fn readBranch(arena: Allocator, io: std.Io, start: []const u8) ?[]const u8 {
+    const gd = findGitDir(arena, io, start) orelse return null;
+    const head_path = std.fs.path.join(arena, &.{ gd.git_dir, "HEAD" }) catch return null;
+    const head = readSmall(arena, io, head_path) orelse return null;
+    const t = std.mem.trim(u8, head, ws);
+    const prefix = "ref: refs/heads/";
+    if (std.mem.startsWith(u8, t, prefix)) return t[prefix.len..];
+    return if (t.len > 7) t[0..7] else t; // detached: short sha
+}
+
+/// The `url` of `[remote "origin"]` in the repository's shared config.
+pub fn originUrl(arena: Allocator, io: std.Io, start: []const u8) ?[]const u8 {
+    const gd = findGitDir(arena, io, start) orelse return null;
+    const cfg_path = std.fs.path.join(arena, &.{ gd.common_dir, "config" }) catch return null;
+    const cfg = readSmall(arena, io, cfg_path) orelse return null;
+
+    var in_origin = false;
+    var lines = std.mem.splitScalar(u8, cfg, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, ws);
+        if (line.len == 0) continue;
+        if (line[0] == '[') {
+            in_origin = isOriginHeader(line);
+            continue;
+        }
+        if (!in_origin) continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..eq], ws), "url")) continue;
+        const v = std.mem.trim(u8, line[eq + 1 ..], ws);
+        return if (v.len > 0) v else null;
+    }
+    return null;
+}
+
+fn isOriginHeader(line: []const u8) bool {
+    const close = std.mem.indexOfScalar(u8, line, ']') orelse return false;
+    const inner = std.mem.trim(u8, line[1..close], ws);
+    if (inner.len < 6 or !std.ascii.eqlIgnoreCase(inner[0..6], "remote")) return false;
+    return std.mem.eql(u8, std.mem.trim(u8, inner[6..], ws), "\"origin\"");
+}
+
+/// Understands the forms git itself accepts for a hosted remote. Credentials
+/// and ports are dropped on the floor; they never reach a `Repo`. The host is
+/// lowercased into `arena` only when it needs it.
+pub fn parseRemote(arena: Allocator, url: []const u8) ?Repo {
+    const u = std.mem.trim(u8, url, ws);
+    var host: []const u8 = undefined;
+    var path: []const u8 = undefined;
+
+    if (std.mem.find(u8, u, "://")) |i| {
+        const scheme = u[0..i];
+        const known = [_][]const u8{ "ssh", "git+ssh", "http", "https" };
+        for (known) |k| {
+            if (std.ascii.eqlIgnoreCase(scheme, k)) break;
+        } else return null;
+        const rest = u[i + 3 ..];
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
+        var auth = rest[0..slash];
+        if (std.mem.lastIndexOfScalar(u8, auth, '@')) |at| auth = auth[at + 1 ..];
+        if (std.mem.indexOfScalar(u8, auth, ':')) |c| auth = auth[0..c];
+        host = auth;
+        path = rest[slash + 1 ..];
+    } else {
+        // scp-like: [user@]host:path, where the colon precedes any slash.
+        const colon = std.mem.indexOfScalar(u8, u, ':') orelse return null;
+        if (std.mem.indexOfScalar(u8, u[0..colon], '/') != null) return null;
+        var h = u[0..colon];
+        if (std.mem.lastIndexOfScalar(u8, h, '@')) |at| h = h[at + 1 ..];
+        host = h;
+        path = u[colon + 1 ..];
+    }
+    if (host.len == 0) return null;
+
+    path = std.mem.trim(u8, path, "/");
+    if (std.mem.endsWith(u8, path, ".git")) path = path[0 .. path.len - 4];
+    path = std.mem.trimEnd(u8, path, "/");
+    const last = std.mem.lastIndexOfScalar(u8, path, '/') orelse return null;
+    const owner = path[0..last];
+    const name = path[last + 1 ..];
+    if (owner.len == 0 or name.len == 0) return null;
+
+    const lower = arena.alloc(u8, host.len) catch return null;
+    for (host, 0..) |ch, k| lower[k] = std.ascii.toLower(ch);
+    return .{ .host = lower, .owner = owner, .name = name };
+}
+
+const testing = std.testing;
+
+fn expectRepo(host: []const u8, owner: []const u8, name: []const u8, got: ?Repo) !void {
+    const r = got orelse return error.TestExpectedRepo;
+    try testing.expectEqualStrings(host, r.host);
+    try testing.expectEqualStrings(owner, r.owner);
+    try testing.expectEqualStrings(name, r.name);
+}
+
+test parseRemote {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try expectRepo("github.com", "acme", "widgets", parseRemote(a, "git@github.com:acme/widgets.git"));
+    try expectRepo("git.tosic.nu", "tosic.killer", "statusline", parseRemote(a, "ssh://git@git.tosic.nu:2222/tosic.killer/statusline.git"));
+    try expectRepo("github.com", "acme", "widgets", parseRemote(a, "https://user:secret@GitHub.com/acme/widgets/\n"));
+    try expectRepo("gitlab.com", "grp/sub", "proj", parseRemote(a, "https://gitlab.com/grp/sub/proj.git"));
+    try expectRepo("bitbucket.org", "team", "repo", parseRemote(a, "git@bitbucket.org:team/repo"));
+    try expectRepo("example.com", "o", "r", parseRemote(a, "git+ssh://example.com/o/r.git"));
+    try testing.expect(parseRemote(a, "https://github.com/acme") == null);
+    try testing.expect(parseRemote(a, "ftp://github.com/acme/widgets") == null);
+    try testing.expect(parseRemote(a, "/local/path/repo") == null);
+    try testing.expect(parseRemote(a, "") == null);
+
+    const r = parseRemote(a, "https://user:secret@GitHub.com/acme/widgets/\n").?;
+    try testing.expect(std.mem.find(u8, r.host, "secret") == null);
+    try testing.expect(std.mem.find(u8, r.owner, "secret") == null);
+    try testing.expect(std.mem.find(u8, r.name, "secret") == null);
+}
+
+test "originUrl reads a worktree's common config" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    try d.createDirPath(io, "main/.git/worktrees/wt");
+    try d.createDirPath(io, "wt");
+    try d.createDirPath(io, "wt/sub/deep");
+    const url = "git@github.com:acme/widgets.git";
+    try d.writeFile(io, .{ .sub_path = "main/.git/HEAD", .data = "ref: refs/heads/trunk\n" });
+    try d.writeFile(io, .{
+        .sub_path = "main/.git/config",
+        .data = "[core]\n\turl = wrong\n[remote \"upstream\"]\n\turl = nope\n[remote \"origin\"]\n\tFetch = x\n\tURL =  " ++ url ++ " \n[branch \"m\"]\n\turl = later\n",
+    });
+    try d.writeFile(io, .{ .sub_path = "main/.git/worktrees/wt/HEAD", .data = "ref: refs/heads/feat\n" });
+    try d.writeFile(io, .{ .sub_path = "main/.git/worktrees/wt/commondir", .data = "../..\n" });
+    // Relative gitdir: resolved against the directory holding the .git file.
+    try d.writeFile(io, .{ .sub_path = "wt/.git", .data = "gitdir: ../main/.git/worktrees/wt\n" });
+
+    const root = try d.realPathFileAlloc(io, ".", a);
+    const wt = try std.fs.path.join(a, &.{ root, "wt/sub/deep" });
+    const main = try std.fs.path.join(a, &.{ root, "main" });
+
+    try testing.expectEqualStrings(url, originUrl(a, io, wt).?);
+    try testing.expectEqualStrings(url, originUrl(a, io, main).?);
+    try testing.expectEqualStrings("feat", readBranch(a, io, wt).?);
+    try testing.expectEqualStrings("trunk", readBranch(a, io, main).?);
+
+    // Absolute gitdir works too.
+    const abs = try std.fmt.allocPrint(a, "gitdir: {s}/main/.git/worktrees/wt\n", .{root});
+    try d.writeFile(io, .{ .sub_path = "wt/.git", .data = abs });
+    try testing.expectEqualStrings(url, originUrl(a, io, wt).?);
 }
