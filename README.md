@@ -169,7 +169,7 @@ shown only when a repo has more than one PR. PRs in a group are joined with
 ` · `, groups with two spaces. When a group continues on the next line, its
 label is repeated.
 
-`prs` starts on its own line, in the right group if it has one. When the PRs do
+`prs` starts in the right group of the line that names it. When the PRs do
 not fit, it continues on the right side of the following lines that have no `>`,
 then on new right-only lines appended after the last one, at most 3 lines in
 all. `+N` counts the PRs not shown, including any entry too wide for every line.

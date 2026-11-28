@@ -70,7 +70,7 @@ then candidate order.
 infra master #31 ✓ · ci ● · feat-ingress #33 review · ci ●
 ```
 
-- Repo label: repo `name`, in the theme's accent colour; the current repo's
+- Repo label: repo `name`, in the primary text colour (the `dir` slot); the current repo's
   label is bold. If two shown repos share a `name`, both use `owner/name`.
 - Each PR: `branch` (dim) + ` ` + `#N` (OSC 8 link to the PR) + the same review
   and CI marks the `pr` segment uses (` ✓`, ` ✗`, ` review`, ` draft`, ` · ci ●`).

@@ -88,6 +88,8 @@ pub fn lookup(c: *segments.Ctx, repo: git.Repo, branch: []const u8, from_stdin: 
 }
 
 pub fn draw(c: *segments.Ctx) !void {
+    // Keys off top-level `cwd` like the other dir segments; prs prefers
+    // workspace.current_dir. Claude Code sends both with the same value.
     const cwd = asStr(dig(c.root, &.{"cwd"})) orelse return;
     const repo = repoAt(c, cwd) orelse return;
     const branch = switch (segments.headOf(c) orelse return) {

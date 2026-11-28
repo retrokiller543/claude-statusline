@@ -1,5 +1,6 @@
-//! The `prs` segment's data: which (repo, branch) pairs this session touches,
-//! and the open PRs found for them, grouped by repo.
+//! The `prs` segment: which (repo, branch) pairs this session touches, the open
+//! PRs found for them grouped by repo, and how those entries are rendered and
+//! placed across the layout's lines.
 
 const std = @import("std");
 const forge = @import("forge.zig");
@@ -14,7 +15,7 @@ const dig = json.dig;
 const asStr = json.asStr;
 const Allocator = std.mem.Allocator;
 
-pub const Cand = struct { dir: []const u8, repo: git.Repo, branch: []const u8, current: bool };
+pub const Cand = struct { repo: git.Repo, branch: []const u8, current: bool };
 
 pub const Entry = struct {
     label: []const u8,
@@ -39,12 +40,12 @@ const Builder = struct {
 
     const Root = struct { path: []const u8, common: []const u8, repo: git.Repo };
 
-    fn add(self: *Builder, dir: []const u8, repo: git.Repo, branch: []const u8, current: bool) void {
+    fn add(self: *Builder, repo: git.Repo, branch: []const u8, current: bool) void {
         if (!git.isPlain(repo.owner) or !git.isPlain(repo.name) or !git.isPlain(branch)) return;
         for (self.list.items) |c| {
             if (sameRepo(c.repo, repo) and std.mem.eql(u8, c.branch, branch)) return;
         }
-        self.list.append(self.arena, .{ .dir = dir, .repo = repo, .branch = branch, .current = current }) catch {};
+        self.list.append(self.arena, .{ .repo = repo, .branch = branch, .current = current }) catch {};
     }
 
     fn visit(self: *Builder, c: *segments.Ctx, dir: []const u8, current: bool) void {
@@ -53,7 +54,7 @@ const Builder = struct {
         const parsed = git.parseRemote(c.arena, repo) orelse return;
         if (git.mainRoot(c.arena, gd)) |root| self.addRoot(root, gd.common_dir, parsed);
         switch (git.headOf(c.arena, c.io, gd) orelse return) {
-            .branch => |b| self.add(dir, parsed, b, current),
+            .branch => |b| self.add(parsed, b, current),
             .detached => {},
         }
     }
@@ -72,7 +73,7 @@ const Builder = struct {
             const common = std.fs.path.resolve(c.arena, &.{gd.common_dir}) catch continue;
             if (std.mem.eql(u8, own, main_git) or !std.mem.eql(u8, common, main_git)) continue;
             switch (git.headOf(c.arena, c.io, gd) orelse continue) {
-                .branch => |b| self.add(dir, root.repo, b, false),
+                .branch => |b| self.add(root.repo, b, false),
                 .detached => {},
             }
         }
@@ -167,7 +168,6 @@ pub fn writeEntry(o: prim.Out, e: Entry, with_label: bool) !void {
     if (with_label) {
         if (e.current_repo) try o.w.writeAll("\x1b[1m");
         try prim.fg(o, o.p.dir, e.label);
-        if (e.current_repo) try o.w.writeAll("\x1b[22m");
         try o.w.writeByte(' ');
     }
     if (e.branch) |b| {
@@ -179,7 +179,7 @@ pub fn writeEntry(o: prim.Out, e: Entry, with_label: bool) !void {
     try segment.marks(o, e.pr);
 }
 
-const max_lines = 3;
+pub const max_lines = 3;
 const group_gap = "  ";
 const pr_gap = " · ";
 
@@ -306,7 +306,7 @@ fn mkPr(n: u64) forge.Pr {
 }
 
 fn cand(owner: []const u8, name: []const u8, branch: []const u8, current: bool) Cand {
-    return .{ .dir = "/x", .repo = .{ .host = "github.com", .owner = owner, .name = name }, .branch = branch, .current = current };
+    return .{ .repo = .{ .host = "github.com", .owner = owner, .name = name }, .branch = branch, .current = current };
 }
 
 test "entries groups by repo, current repo and branch first" {
@@ -443,7 +443,6 @@ test "candidates: order, dedupe, worktrees, stale entries, junk" {
         try testing.expectEqualStrings(w[1], g.branch);
         try testing.expectEqual(w[2], g.current);
     }
-    try testing.expect(std.mem.endsWith(u8, got[3].dir, ".claude/worktrees/w"));
 }
 
 test "candidates falls back to cwd and original_cwd" {

@@ -80,7 +80,7 @@ pub fn render(c: *segments.Ctx) !void {
     }
 
     // Whatever is still queued goes on right-only lines below the layout.
-    while (multi.pending(c) and c.prs_lines < 3) {
+    while (multi.pending(c) and c.prs_lines < multi.max_lines) {
         const mark = out.end;
         if (!try rightAligned(c, mark, 0, true)) break;
         try out.writeByte('\n');
