@@ -40,6 +40,7 @@ const Builder = struct {
     const Root = struct { path: []const u8, common: []const u8, repo: git.Repo };
 
     fn add(self: *Builder, dir: []const u8, repo: git.Repo, branch: []const u8, current: bool) void {
+        if (!git.isPlain(repo.owner) or !git.isPlain(repo.name) or !git.isPlain(branch)) return;
         for (self.list.items) |c| {
             if (sameRepo(c.repo, repo) and std.mem.eql(u8, c.branch, branch)) return;
         }
@@ -705,4 +706,26 @@ test "writeEntry bolds the current repo and links the number" {
     try writeEntry(o, e, false);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "\x1b[1m") == null);
     try testing.expectEqualStrings("m #31 review", try strip(ar.allocator(), w.buffered()));
+}
+
+test "candidates drop repos and branches with control bytes" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    try repoFiles(d, io, "ok", "master", "git@github.com:acme/ok.git");
+    try repoFiles(d, io, "evil-origin", "master", "git@github.com:acme/ev\x1b]0;PWNED\x07il.git");
+    try repoFiles(d, io, "evil-head", "m\x1b]52;c;x\x07x", "git@github.com:acme/fine.git");
+    const root = try d.realPathFileAlloc(io, ".", a);
+    const json_text = try std.fmt.allocPrint(a,
+        \\{{"workspace":{{"current_dir":"{0s}/ok","added_dirs":["{0s}/evil-origin","{0s}/evil-head"]}}}}
+    , .{root});
+    var c = ctxFor(a, try parse(a, json_text), try xdgEnviron(a, root));
+
+    const got = candidates(&c);
+    try testing.expectEqual(@as(usize, 1), got.len);
+    try testing.expectEqualStrings("ok", got[0].repo.name);
 }

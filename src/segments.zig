@@ -199,7 +199,9 @@ pub fn draw(c: *Ctx, seg: Seg) !void {
         // directory to be a statement about.
         .branch => {
             if (dig(c.root, &.{"cwd"}) == null) return;
-            if (branchOf(c)) |b| try fg(c.out, c.out.p.green, b) else try fg(c.out, c.out.p.dim, "(no git)");
+            if (branchOf(c)) |b| {
+                if (git.isPlain(b)) try fg(c.out, c.out.p.green, b);
+            } else try fg(c.out, c.out.p.dim, "(no git)");
         },
 
         .diff => {
@@ -237,4 +239,26 @@ test "default layout names only real segments" {
         }
     }
     try std.testing.expect(n > 0);
+}
+
+test "branch segment writes nothing for a branch with control bytes" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const opt: options.Opt = .{};
+    var c: Ctx = .{
+        .root = try std.json.parseFromSliceLeaky(std.json.Value, ar.allocator(), "{\"cwd\":\"/x\"}", .{}),
+        .now = 0,
+        .io = std.testing.io,
+        .arena = ar.allocator(),
+        .out = .{ .w = &w, .p = theme.themes[0][1], .opt = &opt },
+        .environ = undefined,
+    };
+    c.git = git.Head{ .branch = "m\x1b]0;x\x07" };
+    try draw(&c, .branch);
+    try std.testing.expectEqual(@as(usize, 0), w.end);
+    c.git = git.Head{ .branch = "main" };
+    try draw(&c, .branch);
+    try std.testing.expect(w.end > 0);
 }

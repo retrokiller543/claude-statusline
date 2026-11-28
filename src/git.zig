@@ -207,6 +207,13 @@ fn isOriginHeader(line: []const u8) bool {
     return std.mem.eql(u8, std.mem.trim(u8, inner[6..], ws), "\"origin\"");
 }
 
+/// False when `s` holds a control byte. Repo names and branches come from files
+/// in directories that were never cd'd into, and reach the terminal verbatim.
+pub fn isPlain(s: []const u8) bool {
+    for (s) |b| if (b < 0x20 or b == 0x7f) return false;
+    return true;
+}
+
 /// Understands the forms git itself accepts for a hosted remote. Credentials
 /// and ports are dropped on the floor; they never reach a `Repo`. The host is
 /// lowercased into `arena` only when it needs it.
