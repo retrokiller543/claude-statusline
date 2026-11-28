@@ -9,7 +9,7 @@ pub const Auth = struct { scheme: Scheme, value: []const u8 };
 
 pub const max_response = 1024 * 1024;
 
-pub const Error = error{ HttpStatus, BadToken, ResponseTooLarge };
+pub const Error = error{ HttpStatus, BadToken, ResponseTooLarge, InsecureUrl };
 
 /// Formats the Authorization header value. The token only ever goes here.
 /// A token with CR or LF would inject headers (and trips a std assert).
@@ -20,6 +20,14 @@ pub fn authHeader(arena: Allocator, auth: Auth) ![]const u8 {
         .token => "token",
     };
     return std.fmt.allocPrint(arena, "{s} {s}", .{ word, auth.value });
+}
+
+/// A credential never travels over cleartext: with auth set, only `https://`
+/// is allowed. Unauthenticated requests are left alone.
+pub fn requireTlsForAuth(has_auth: bool, url: []const u8) Error!void {
+    if (!has_auth) return;
+    const scheme = "https://";
+    if (url.len < scheme.len or !std.ascii.eqlIgnoreCase(url[0..scheme.len], scheme)) return error.InsecureUrl;
 }
 
 pub fn checkStatus(status: std.http.Status) Error!void {
@@ -80,6 +88,7 @@ pub const Http = struct {
     // ConnectTcpOptions.timeout, unreachable from fetch), so the refresher
     // arms SIGALRM against a hung request.
     fn send(self: *Http, url: []const u8, payload: ?[]const u8) ![]const u8 {
+        try requireTlsForAuth(self.auth != null, url);
         const buf = try self.arena.alloc(u8, max_response);
         var out: std.Io.Writer = .fixed(buf);
         const av: ?[]const u8 = if (self.auth) |a| try authHeader(self.arena, a) else null;
@@ -92,6 +101,15 @@ pub const Http = struct {
         return out.buffered();
     }
 };
+
+test "requireTlsForAuth refuses cleartext only when authenticated" {
+    try std.testing.expectError(error.InsecureUrl, requireTlsForAuth(true, "http://forge.example/api"));
+    try std.testing.expectError(error.InsecureUrl, requireTlsForAuth(true, "ftp://x"));
+    try std.testing.expectError(error.InsecureUrl, requireTlsForAuth(true, "https:/x"));
+    try requireTlsForAuth(true, "https://forge.example/api");
+    try requireTlsForAuth(true, "HTTPS://forge.example/api");
+    try requireTlsForAuth(false, "http://127.0.0.1:9");
+}
 
 test "authHeader rejects CR and LF in the token" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
