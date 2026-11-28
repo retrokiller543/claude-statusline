@@ -104,6 +104,7 @@ check "--list exits 0" 0 "$("$BIN" --list >/dev/null; echo $?)"
 check "--bar-width 4 accepted" 3 "$(full | plain --bar-width 4 | wc -l | tr -d ' ')"
 check "--bar-width 40 accepted" 3 "$(full | plain --bar-width 40 | wc -l | tr -d ' ')"
 check "--bar-width 3 rejected" 1 "$(full | plain --bar-width 3 | grep -c 'out of range')"
+check "--bar-width 99 rejected" 1 "$(full | plain --bar-width 99 | grep -c 'out of range')"
 
 [ "$fail" -eq 0 ] || { echo "smoke: FAILED" >&2; exit 1; }
 echo "smoke: all checks passed"

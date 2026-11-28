@@ -11,6 +11,11 @@ pub const max_bar_width = 40;
 pub const Opt = struct {
     layout: []const u8 = default_layout,
     width: usize = 11,
+    /// Columns kept clear on the right of a `>` group, on top of the 4 the
+    /// client reserves for its own chrome.
+    right_margin: usize = 0,
+    /// Terminal width from `$COLUMNS`; null when unset or unparseable.
+    columns: ?usize = null,
     theme: theme.Palette = undefined,
     bar: theme.BarStyle = undefined,
     /// Set when an argument was rejected. Surfaced on the statusline itself,
@@ -35,6 +40,7 @@ pub const usage =
     \\  --theme NAME       color scheme (default: light)
     \\  --bar SHAPE        block | hairline | dots (default: block)
     \\  --bar-width N      cells per bar, 4..40 (default: 11)
+    \\  --right-margin N   columns kept free right of a '>' group, 0..40 (default: 0)
     \\  --layout SPEC      '/' separates lines, ',' separates segments
     \\  --list             print available themes, shapes and segments
     \\  -h, --help         this text
@@ -64,8 +70,15 @@ pub fn parseArgs(opt: *Opt, argv: []const [:0]const u8) void {
             i += 1;
         } else if (eq(a, "--bar-width")) {
             const v = val orelse return opt.fail("--bar-width needs a value");
-            opt.width = std.fmt.parseInt(usize, v, 10) catch return opt.fail("--bar-width is not a number");
-            if (opt.width < 4 or opt.width > max_bar_width) return opt.fail("--bar-width out of range 4..40");
+            const n = std.fmt.parseInt(usize, v, 10) catch return opt.fail("--bar-width is not a number");
+            if (n < 4 or n > max_bar_width) return opt.fail("--bar-width out of range 4..40");
+            opt.width = n;
+            i += 1;
+        } else if (eq(a, "--right-margin")) {
+            const v = val orelse return opt.fail("--right-margin needs a value");
+            const n = std.fmt.parseInt(usize, v, 10) catch return opt.fail("--right-margin is not a number");
+            if (n > 40) return opt.fail("--right-margin out of range 0..40");
+            opt.right_margin = n;
             i += 1;
         } else return opt.fail("unknown flag");
     }
