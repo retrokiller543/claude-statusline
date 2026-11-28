@@ -152,7 +152,7 @@ download would. `install.sh` strips the attribute anyway.)
 
 ### From source
 
-Needs Zig 0.16.
+Needs Zig 0.17.
 
 ```sh
 zig build
@@ -228,9 +228,9 @@ reclaims it. `main` takes `std.process.Init.Minimal` rather than the full
 before `main` is even entered — more work than everything below it put
 together.
 
-### On Zig 0.16
+### On Zig 0.17
 
-That release reworked IO into an explicit dependency, so most examples online
+0.16 reworked IO into an explicit dependency, so most examples online
 no longer compile:
 
 - `std.fs.File` is now `std.Io.File`; `writer()` / `reader()` take an `Io`
@@ -239,6 +239,8 @@ no longer compile:
 - `std.posix.isatty` is now `File.isTty(io)`
 - `{d:0>2}` reads the leading `0` as a sign flag on signed integers and renders
   `5` as `+5` instead of `05`, hence the hand-rolled `pad()`
+- `std.Build` has no `args` field; forward `zig build run -- ...` arguments with
+  `run.addPassthruArgs()`
 
 ## Tests
 

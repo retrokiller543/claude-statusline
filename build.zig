@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
 
     const run = b.addRunArtifact(exe);
     run.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run.addArgs(args);
+    run.addPassthruArgs();
     b.step("run", "Build and run (feed it session JSON on stdin)").dependOn(&run.step);
 
     // Unit tests run with safety checks on regardless of how the exe is built;
