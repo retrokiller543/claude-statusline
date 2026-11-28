@@ -45,7 +45,14 @@ fn login(r: ReviewObj) []const u8 {
 pub fn parseReviews(body: []const u8) !forge.Review {
     var buf: [64 * 1024]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const revs = try std.json.parseFromSliceLeaky([]const ReviewObj, fba.allocator(), body, .{ .ignore_unknown_fields = true });
+    return reviewVerdict(try parseReviewPage(fba.allocator(), body));
+}
+
+fn parseReviewPage(arena: Allocator, body: []const u8) ![]const ReviewObj {
+    return std.json.parseFromSliceLeaky([]const ReviewObj, arena, body, .{ .ignore_unknown_fields = true });
+}
+
+fn reviewVerdict(revs: []const ReviewObj) forge.Review {
     var approved = false;
     for (revs) |r| {
         if (!counts(r)) continue;
@@ -86,6 +93,20 @@ pub fn pathSeg(arena: Allocator, s: []const u8) ![]const u8 {
 
 const max_pages = 5;
 
+/// Every page of reviews, then the verdict: the latest review per reviewer
+/// can sit on any page. Running out of pages is an error, not a verdict.
+fn fetchReviews(h: *http.Http, base: []const u8) !forge.Review {
+    var all: std.ArrayList(ReviewObj) = .empty;
+    var page: usize = 1;
+    while (page <= max_pages) : (page += 1) {
+        const url = try std.fmt.allocPrint(h.arena, "{s}?limit=50&page={d}", .{ base, page });
+        const revs = try parseReviewPage(h.arena, try h.get(url));
+        if (revs.len == 0) return reviewVerdict(all.items);
+        try all.appendSlice(h.arena, revs);
+    }
+    return error.IncompletePages;
+}
+
 pub fn fetch(h: *http.Http, api_base: []const u8, repo: git.Repo, branch: []const u8) !forge.PrStatus {
     const o = try pathSeg(h.arena, repo.owner);
     const n = try pathSeg(h.arena, repo.name);
@@ -95,10 +116,10 @@ pub fn fetch(h: *http.Http, api_base: []const u8, repo: git.Repo, branch: []cons
         const body = try h.get(url);
         if (try parsePulls(h.arena, body, branch)) |m| break m;
         if (std.mem.eql(u8, std.mem.trim(u8, body, " \t\r\n"), "[]")) return .none;
-    } else return .none;
+    } else return error.IncompletePages; // out of pages is not proof the PR is absent
 
     const rurl = try std.fmt.allocPrint(h.arena, "{s}/repos/{s}/{s}/pulls/{d}/reviews", .{ api_base, o, n, head.number });
-    const review: forge.Review = if (head.draft) .draft else try parseReviews(try h.get(rurl));
+    const review: forge.Review = if (head.draft) .draft else try fetchReviews(h, rurl);
     const surl = try std.fmt.allocPrint(h.arena, "{s}/repos/{s}/{s}/commits/{s}/status", .{ api_base, o, n, try pathSeg(h.arena, head.sha) });
     const ci = try parseStatus(try h.get(surl));
     return .{ .open = .{ .number = head.number, .url = head.url, .review = review, .ci = ci } };
@@ -122,6 +143,16 @@ test "parseReviews latest per reviewer" {
     try std.testing.expectEqual(forge.Review.approved, try parseReviews(@embedFile("testdata/forgejo-reviews-approved.json")));
     try std.testing.expectEqual(forge.Review.pending, try parseReviews(@embedFile("testdata/forgejo-reviews-comment.json")));
     try std.testing.expectEqual(forge.Review.pending, try parseReviews("[]"));
+}
+
+test "reviewVerdict sees a later change request from another page" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p1 = try parseReviewPage(a, "[{\"id\":1,\"user\":{\"login\":\"a\"},\"state\":\"APPROVED\"}]");
+    const p2 = try parseReviewPage(a, "[{\"id\":5,\"user\":{\"login\":\"a\"},\"state\":\"REQUEST_CHANGES\"}]");
+    try std.testing.expectEqual(forge.Review.approved, reviewVerdict(p1));
+    try std.testing.expectEqual(forge.Review.changes_requested, reviewVerdict(&.{ p1[0], p2[0] }));
 }
 
 test "parseReviews skips dismissed reviews" {
