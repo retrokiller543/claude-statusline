@@ -8,7 +8,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseFast });
 
     const root = b.createModule(.{
-        .root_source_file = b.path("statusline.zig"),
+        .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -18,14 +18,14 @@ pub fn build(b: *std.Build) void {
 
     const run = b.addRunArtifact(exe);
     run.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run.addArgs(args);
+    run.addPassthruArgs();
     b.step("run", "Build and run (feed it session JSON on stdin)").dependOn(&run.step);
 
     // Unit tests run with safety checks on regardless of how the exe is built;
     // ReleaseFast would compile out the overflow and bounds checks that make a
     // failing test say something useful.
     const test_mod = b.createModule(.{
-        .root_source_file = b.path("statusline.zig"),
+        .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = .Debug,
     });

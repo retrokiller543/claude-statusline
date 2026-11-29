@@ -1,7 +1,7 @@
 # statusline
 
-A Claude Code statusline in one Zig file. No daemon, no cache, no background
-process — it reads the JSON that Claude Code pipes to stdin, prints up to three
+A Claude Code statusline in Zig. No daemon, no cache, no background process
+(unless you opt in to the `pr` segment, see [PR status](#pr-status)) — it reads the JSON that Claude Code pipes to stdin, prints up to three
 lines, and exits in a couple of milliseconds.
 
 ```
@@ -10,10 +10,10 @@ lines, and exits in a couple of milliseconds.
 ⚙ effort:high · think:on · fast:off · style:default
 ```
 
-Twelve themes, three bar shapes, seventeen segments you can arrange however
+Twelve themes, three bar shapes, nineteen segments you can arrange however
 you like. `zig build && cp zig-out/bin/statusline ~/.claude/`.
 
-## Why it's one file
+## Why startup is the whole cost
 
 A statusline is not on anyone's critical path, so wall-clock time is the wrong
 thing to measure. What it actually spends is **CPU, once per second, per open
@@ -33,10 +33,13 @@ and some arithmetic:
 | `→23%` projection | extrapolate the burn rate to `resets_at` | three lines of arithmetic |
 | `cache 58m11s` | `mtime(transcript_path)` + the 1h cache TTL | one `stat` |
 | branch name | read `.git/HEAD` | one `read` |
+| `pr` (opt-in) | cache file, refreshed by a detached process | one `read`; a spawn when stale |
 
 Everything on screen is either already in the payload or two syscalls away.
 There is nothing here worth caching, and nothing worth keeping a process alive
-for. The only real cost is starting up — so don't spend much starting up.
+for. The one exception is `pr`, which needs the network: it is the only segment
+that uses a cache or a background process, and only when you put it in your
+layout. The only real cost is starting up — so don't spend much starting up.
 
 Two things that look free and are not:
 
@@ -48,7 +51,7 @@ Two things that look free and are not:
 
 ## Segments
 
-Seventeen, each of which renders nothing at all when its data is absent — a
+Nineteen, each of which renders nothing at all when its data is absent — a
 missing field drops one segment, never the whole line.
 
 | | | | |
@@ -59,7 +62,8 @@ missing field drops one segment, never the whole line.
 | `dur` | session duration | `api` | time spent in API calls |
 | `ver` | Claude Code version | `dir` | current directory |
 | `branch` | git branch, or `(no git)` | `diff` | lines added / removed |
-| `effort` `think` `fast` `style` | session modes | | |
+| `effort` `think` `fast` `style` | session modes | `pr` | PR status, opt-in, see [PR status](#pr-status) |
+| `prs` | PRs across several repos, opt-in, see [Several repos](#several-repos) | | |
 
 `ctxbar` exists for accounts with no rate limits at all — relays, Bedrock,
 Vertex — where `5h` and `7d` render nothing and the line wants an anchor:
@@ -81,8 +85,112 @@ moving one, and adding a line means adding a `/` — which is why there is no
 config file and no list of `show_x` toggles. Ordering and grouping come free
 with a list and don't come at all with a pile of booleans.
 
+`>` splits a line into a left and a right group. The right group is padded so
+it ends at `COLUMNS - 4 - right_margin` (the client reserves 4 columns of its
+own); with no `COLUMNS`, or when the two groups don't fit, it falls back to a plain separator after the left group.
+Put it on line 2, where Claude Code's own notifications don't compete for the
+right edge of row 1:
+
+```sh
+statusline --layout '5h,7d,model,ctx,cache,cost / dir,branch,diff,dur > pr / effort,think,fast,style'
+```
+
+`--right-margin N` (0..40, default 0) keeps N more columns free on the right.
+Use it to match any `padding` you have configured for the statusline, so the
+group lines up with the rest of the UI.
+
 A line whose segments all render nothing is dropped, separator and all. So a
 narrow layout on a quiet session collapses instead of leaving debris.
+
+## PR status
+
+`pr` shows the pull request for the current branch. It is opt-in: add it to a
+line, typically the right group of line 2 (`… > pr`).
+
+It renders from a cache only, never from the network. The cache lives in
+`$XDG_CACHE_HOME/claude-statusline/pr` (else `~/.cache/claude-statusline/pr`,
+on macOS `~/Library/Caches/claude-statusline/pr`) and is shared by all
+sessions. When a record is stale (older than 60 s, or 300 s after an error),
+the render spawns one detached `statusline --refresh-pr` and moves on; the next
+render shows what it fetched. Set `refreshInterval` in `settings.json` so a
+finished fetch shows up promptly instead of on your next keystroke. Until the
+cache has something, the `pr` field Claude Code sends on stdin is used as an
+instant fallback (GitLab `mr` is ignored). A detached HEAD shows nothing. Every
+failure shows nothing or the last good value. `STATUSLINE_PR_NO_REFRESH=1`
+suppresses the spawn.
+
+The forge comes from the `origin` host: `github.com` is GitHub, `bitbucket.org`
+is Bitbucket, anything else is treated as Forgejo/Gitea. `--forge
+HOST=KIND[@URL]` (repeatable, max 8) overrides the kind and the API base, for
+GitHub Enterprise, self-hosted instances, SSH aliases, or non-default API
+paths:
+
+```sh
+statusline --layout '… > pr' --forge git.example.com=forgejo --forge ghe.corp=github@https://ghe.corp/api
+```
+
+For Forgejo, [tea](https://gitea.com/gitea/tea) logins also supply the API URL.
+
+Tokens are optional for public Forgejo/Gitea repositories; GitHub and Bitbucket need one (without it only the PR Claude Code itself reports is shown). They are looked up in this order:
+
+| Forge | Token |
+|---|---|
+| GitHub | `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth token --hostname HOST` |
+| Forgejo | `FORGEJO_TOKEN`, `GITEA_TOKEN`, then the matching tea login's token |
+| Bitbucket | `BITBUCKET_TOKEN` |
+
+Environment variables must be set where `claude` is launched. The Forgejo env
+token is only sent to a host named by a `--forge` override or a tea login;
+otherwise requests go unauthenticated. If you only have `FORGEJO_TOKEN`, add
+`--forge HOST=forgejo`. Tokens never appear in argv, the cache, or output, and
+redirects are not followed. HTTPS proxies (`https_proxy`) are not supported.
+An origin on an unknown host is treated as Forgejo and queried anonymously, so
+add a `--forge` override for anything else.
+
+If the segment is empty, run `statusline --pr-debug` inside the repository
+first. It prints the repo, branch, forge, API base, token *source* (never the
+value) and the outcome. It makes a real request, and accepts only `--forge`.
+
+### Several repos
+
+`pr` follows the current directory only. Its repo always comes from that
+directory's own git `origin`, not from the `workspace.repo` Claude Code sends.
+`prs` shows the PRs of every repo in the session. It is opt-in and not in the
+default layout.
+
+It looks at the current directory, the directory the session started in when
+you are in a worktree (`worktree.original_cwd`), every `/add-dir` directory, and
+the Claude-made worktrees under `<repo>/.claude/worktrees/`. There is one entry
+per (repo, branch), and only branches with an open PR appear.
+
+Entries are grouped by repo, the current repo first and in bold. The label is
+the repo name, or `owner/name` when two shown repos share a name. The branch is
+shown only when a repo has more than one PR. PRs in a group are joined with
+` · `, groups with two spaces. When a group continues on the next line, its
+label is repeated.
+
+`prs` starts in the right group of the line that names it. When the PRs do
+not fit, it continues on the right side of the following lines that have no `>`,
+then on new right-only lines appended after the last one, at most 3 lines in
+all. `+N` counts the PRs not shown, including any entry too wide for every line.
+Without `COLUMNS` it uses one line: 3 PRs, then `+N`.
+
+Put `prs` last in its right group, because it takes the room that remains. In a
+left group it renders on one line. It shares the budget of 3 refreshes per
+render with `pr`.
+
+```sh
+statusline --layout '5h,7d,model,ctx,cache,cost / dir,branch,diff,dur > prs / effort,think,fast,style'
+```
+
+At `COLUMNS=60` with `--layout 'model,dir / dir > prs / dir'`:
+
+```
+infra
+⤷ infra                   infra master #11 review · ci ●
+⚙ infra                      infra dev #22 review · ci ●
+          web #33 review · ci ●  tools #44 review · ci ●
+```
 
 ## Themes
 
@@ -107,7 +215,7 @@ Twelve are built in: `light` `dark` `gruvbox` `gruvbox-light` `nord` `mocha`
 `light` and `dark` are deliberately desaturated — standard ANSI greens and
 blues glare on a white terminal and light grays vanish into it outright.
 
-Adding one is a single row in the table at the top of `statusline.zig`. No
+Adding one is a single row in the table at the top of `src/theme.zig`. No
 logic changes.
 
 There is no terminal-background auto-detection, and there won't be: it needs an
@@ -152,7 +260,7 @@ download would. `install.sh` strips the attribute anyway.)
 
 ### From source
 
-Needs Zig 0.16.
+Needs Zig 0.17.
 
 ```sh
 zig build
@@ -177,7 +285,8 @@ Either way, in `~/.claude/settings.json`:
 Configuration lives entirely in that command string, which is the point of
 using flags rather than a config file or environment variables: the complete
 current setup is visible in the same place you already look, and environment
-variables aren't reliably visible to a spawned statusline process anyway.
+variables aren't reliably visible to a spawned statusline process anyway
+(the one exception is PR status, whose API tokens come from the environment; see above).
 
 `statusline --list` prints every theme, shape and segment name.
 
@@ -189,7 +298,7 @@ twenty-four sessions refreshing once a second.
 
 | | CPU/call | wall/call | @24 Hz |
 |---|---|---|---|
-| **this** | **2.4 ms** | 3.8 ms | **5.7%** of a core |
+| **this** (no `pr`) | **2.4 ms** | 3.8 ms | **5.7%** of a core |
 | `bench/statusline.py` | 24.0 ms | 26.0 ms | 57.6% |
 
 `bench/statusline.py` is the control, not an alternative. It produces
@@ -202,10 +311,19 @@ That is what a native binary buys, and it's also why a resident daemon doesn't
 buy the same thing: a daemon's thin client is another process paying the same
 startup floor, plus a process that now runs whether or not anyone is looking.
 
+`pr` is the one segment that breaks "no cache, no background process", and only
+when you ask for it: it reads one cache file per render, and a stale record
+costs one detached spawn (at most one per render, guarded by a lock).
+
 If the cost ever does matter, `refreshInterval` is the cheapest lever, since
 the aggregate rate is sessions divided by interval.
 
 ## Implementation notes
+
+**`pr` is the exception.** Everything else here is stateless. With `pr` in the
+layout, a stale cache entry spawns a detached `statusline --refresh-pr` that
+fetches over HTTPS and writes the cache; the render itself never waits on it.
+Without `pr` in `--layout` there is no cache read, no lock and no spawn.
 
 **Optional segments are free.** The renderer writes everything into one buffer
 and tracks the write position. For each segment it marks the position, emits
@@ -228,9 +346,9 @@ reclaims it. `main` takes `std.process.Init.Minimal` rather than the full
 before `main` is even entered — more work than everything below it put
 together.
 
-### On Zig 0.16
+### On Zig 0.17
 
-That release reworked IO into an explicit dependency, so most examples online
+0.16 reworked IO into an explicit dependency, so most examples online
 no longer compile:
 
 - `std.fs.File` is now `std.Io.File`; `writer()` / `reader()` take an `Io`
@@ -239,6 +357,8 @@ no longer compile:
 - `std.posix.isatty` is now `File.isTty(io)`
 - `{d:0>2}` reads the leading `0` as a sign flag on signed integers and renders
   `5` as `+5` instead of `05`, hence the hand-rolled `pad()`
+- `std.Build` has no `args` field; forward `zig build run -- ...` arguments with
+  `run.addPassthruArgs()`
 
 ## Tests
 

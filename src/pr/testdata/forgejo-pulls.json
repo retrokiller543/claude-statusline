@@ -1,0 +1,4 @@
+[
+  {"number": 7, "html_url": "https://git.example/acme/widgets/pulls/7", "draft": false, "head": {"ref": "other", "sha": "aaa111"}, "title": "x"},
+  {"number": 9, "html_url": "https://git.example/acme/widgets/pulls/9", "head": {"ref": "feature/x", "sha": "bbb222"}, "user": {"login": "carol"}}
+]

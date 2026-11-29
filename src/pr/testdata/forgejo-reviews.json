@@ -1,0 +1,5 @@
+[
+  {"id": 1, "user": {"login": "alice"}, "state": "APPROVED", "dismissed": false, "stale": false},
+  {"id": 3, "user": {"login": "alice"}, "state": "REQUEST_CHANGES", "dismissed": false, "stale": false},
+  {"id": 2, "user": {"login": "bob"}, "state": "APPROVED", "dismissed": false, "stale": false}
+]
